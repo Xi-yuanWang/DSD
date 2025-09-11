@@ -128,7 +128,7 @@ torchrun --nproc_per_node=8 --nnodes=$num_nodes --node_rank=${NODE_RANK} --maste
     --entity $YOUR_WANDB_ENTITY --enable_wandb
 ```
 
-CUDA_VISIBLE_DEVICES=2,3,4,5,6,7 nohup torchrun main_contrast.py --project contrast --exp_name contrast_debug --auto_resume --load_from released_model/detok-BB-gamm3.0-m0.7-decoder_tuned.pth  --batch_size 32 --model detok_BB --gamma 3.0 --mask_ratio 0.7 --online_eval --epochs 50 --discriminator_start_epoch 100 --data_path /data1/prune/imagenet/train > debug.out &
+CUDA_VISIBLE_DEVICES=0,1,2,3 nohup torchrun --nproc_per_node=4 --master_port=15901 main_contrast.py  --project contrast --exp_name x0x1 --cons_type x0x1 --auto_resume --load_from released_model/detok-BB-gamm3.0-m0.7-decoder_tuned.pth  --batch_size 64 --model detok_BB --gamma 3.0 --mask_ratio 0.7 --online_eval --epochs 50 --discriminator_start_epoch 100 --data_path /data/imagenet/train/ > contrast.x0x1.out &
 
 
 Decoder fine-tuning:

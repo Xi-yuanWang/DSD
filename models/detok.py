@@ -197,8 +197,8 @@ class Encoder(nn.Module):
 
         len_keep = int(np.ceil(seq_len * (1 - mask_ratio)))
         if aug:
-            noise = torch.rand(bsz//2, seq_len, device=x.device)
-            noise = torch.concat((noise, noise), dim=0)
+            noise = torch.rand(1, seq_len, device=x.device)
+            noise = noise.repeat(bsz, 1)
         else:
             noise = torch.rand(bsz, seq_len, device=x.device)
         

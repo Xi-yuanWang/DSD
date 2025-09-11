@@ -138,6 +138,8 @@ def main(args: argparse.Namespace) -> int:
 def get_args_parser():
     parser = argparse.ArgumentParser("Reconstruction model training", add_help=False)
 
+    parser.add_argument("--cons_type", choices=["x0x1", "x0x2", "x1x2"], default="x1x2")
+
     # basic training parameters
     parser.add_argument("--start_epoch", default=0, type=int)
     parser.add_argument("--epochs", default=200, type=int)
