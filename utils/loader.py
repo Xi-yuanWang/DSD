@@ -4,6 +4,7 @@ from functools import partial
 from typing import Any, Callable
 
 import numpy as np
+import torch
 from PIL import Image
 from torchvision.datasets.folder import default_loader
 
@@ -145,13 +146,17 @@ class ListDataset:
                 img = default_loader(img_path_full)
                 
             img = self.transform(img)
-            if should_flip:
-                img = img.flip(dims=[2])
-                
-            if len(to_return) > 0:
-                to_return["img"] = img
+            if isinstance(img, tuple):
+                to_return["img"] = img[0]
+                to_return["img_aug"] = img[1]
             else:
-                to_return = {"img": img}
+                if should_flip:
+                    img = img.flip(dims=[2])
+                    
+                if len(to_return) > 0:
+                    to_return["img"] = img
+                else:
+                    to_return = {"img": img}
 
         if self.return_index:
             to_return["index"] = index
@@ -164,3 +169,35 @@ class ListDataset:
 
     def __len__(self) -> int:
         return len(self.samples)
+
+from safetensors import safe_open
+import os.path as osp
+class PrecomputedDataset:
+    def __init__(
+        self,
+        data_root: str,
+        should_flip: bool = True,
+    ):
+        self.data_root = data_root
+        self.file = safe_open(self.data_root, "torch", "cpu")
+        self.datalen = self.file.get_slice("y").get_shape()[0]
+    
+    
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        should_flip = np.random.rand() < 0.5
+        should_flip = int(should_flip)
+        to_return = {}
+       
+        mean = self.file.get_slice("mean")[index, should_flip]
+        std = self.file.get_slice("std")[index, should_flip]
+        y = self.file.get_slice("y")[index]
+        
+        to_return = {"img": mean + std * torch.randn_like(std)}
+
+        to_return["index"] = index
+        to_return["label"] = y
+
+        return to_return
+
+    def __len__(self) -> int:
+        return self.datalen

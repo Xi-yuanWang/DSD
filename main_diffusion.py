@@ -13,15 +13,15 @@ import torch.distributed
 
 import models
 import utils.distributed as distributed
-from utils.builders import create_generation_model, create_optimizer_and_scaler, create_train_dataloader
+from utils.builders import create_generation_model, create_optimizer_and_scaler, create_cache_train_dataloader
 from utils.misc import ckpt_resume, save_checkpoint
 from utils.train_utils import (
     collect_tokenizer_stats,
     evaluate_generator,
     setup,
-    train_one_epoch_generator,
+    train_one_epoch_generator_cache,
     visualize_generator,
-    visualize_tokenizer,
+    vis_precompute_debug,
 )
 
 # performance optimizations
@@ -36,39 +36,30 @@ logger = logging.getLogger("DeTok")
 def main(args: argparse.Namespace) -> int:
     global logger
     wandb_logger = setup(args)
-    data_loader_train = create_train_dataloader(args)
+    data_loader_train = create_cache_train_dataloader(args)
 
     # initialize models
     model, tokenizer, ema_model = create_generation_model(args)
     optimizer, loss_scaler = create_optimizer_and_scaler(args, model)
     model_wo_ddp = model
 
-    # handle token caching or tokenizer statistics collection
-    if args.collect_tokenizer_stats:
-        tmp_data_loader = create_train_dataloader(
-            args, should_flip=False, batch_size=args.tokenizer_bsz,
-            return_path=True, drop_last=False
-        )
-        # (B, C, H, W) for chan_dim=2 or (B, seq_len, C) for chan_dim=1
-        chan_dim = 2 if args.tokenizer in models.DeTok_models else 1
-        
-        # collect stats
-        result_dict = collect_tokenizer_stats(
-            tokenizer, tmp_data_loader, chan_dim=chan_dim,
-            stats_dict_key=args.stats_key,
-            stats_dict_path=args.stats_cache_path,
-            overwrite_stats=args.overwrite_stats,
-        )
-        # update tokenizer with computed statistics
-        mean, std = result_dict["channel"]
-        if mean.ndim > 0:
-            n_chans = len(mean) // 2
-            mean, std = mean[:n_chans], std[:n_chans]
-        tokenizer.reset_stats(mean, std)
-        
-        del tmp_data_loader
-        data_dict = next(iter(data_loader_train))
-        visualize_tokenizer(args, tokenizer, ema_model=None, data_dict=data_dict)
+    import os.path as osp
+    from safetensors import safe_open
+    statpath = args.data_path + "stats.pt"
+    if not osp.exists(statpath):
+        assert distributed.get_world_size()==1
+        with safe_open(args.data_path, "torch", "cpu") as f:
+            mean = f.get_tensor("mean") # (N,2,L,C)
+        print(mean.shape)
+        scale, offset = mean.std(dim=0).mean(dim=(0, 1)), mean.mean(dim=0).mean(dim=(0, 1))
+        scale, offset = scale.reshape(-1), offset.reshape(-1) # (C,), (C,)
+        del mean
+        torch.save((scale, offset), statpath)
+        exit()
+    scale, offset = torch.load(statpath, weights_only=False)
+    tokenizer.reset_stats(offset, scale)
+
+    # vis_precompute_debug(args, tokenizer, data_loader_train)
 
     # setup distributed training
     if distributed.is_enabled():
@@ -102,7 +93,7 @@ def main(args: argparse.Namespace) -> int:
     start_time = time.time()
 
     for epoch in range(args.start_epoch, args.epochs):
-        train_one_epoch_generator(
+        train_one_epoch_generator_cache(
             args, model, data_loader_train, optimizer, loss_scaler, wandb_logger,
             epoch, ema_model, tokenizer
         )
@@ -224,7 +215,7 @@ def get_args_parser():
     parser.add_argument("--print_freq", type=int, default=100)
     parser.add_argument("--eval_freq", type=int, default=40)
     parser.add_argument("--vis_freq", type=int, default=10)
-    parser.add_argument("--save_freq", type=int, default=1)
+    parser.add_argument("--save_freq", type=int, default=5)
     parser.add_argument("--last_elapsed_time", type=float, default=0.0)
 
     # checkpoint parameters
@@ -232,7 +223,7 @@ def get_args_parser():
     parser.add_argument("--resume_from", default=None, help="resume model weights and optimizer state")
     parser.add_argument("--load_from", type=str, default=None, help="load from pretrained model")
     parser.add_argument("--load_tokenizer_from", type=str, default=None, help="load from pretrained tokenizer")
-    parser.add_argument("--keep_n_ckpts", default=1, type=int, help="keep the last n checkpoints")
+    parser.add_argument("--keep_n_ckpts", default=100, type=int, help="keep the last n checkpoints")
     parser.add_argument("--milestone_interval", default=100, type=int, help="keep checkpoints every n epochs")
 
     # evaluation parameters

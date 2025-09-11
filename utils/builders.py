@@ -6,11 +6,72 @@ import torchvision.transforms as transforms
 import models
 import utils.distributed as distributed
 import utils.losses as losses
-from utils.loader import ListDataset, center_crop_arr
+from utils.loader import ListDataset, center_crop_arr, PrecomputedDataset
 from utils.misc import NativeScalerWithGradNormCount
-
+from moco_augmentation import moco_aug, TwoCropsTransform
 logger = logging.getLogger("DeTok")
 
+
+def create_contrast_train_dataloader(args, should_flip=True, batch_size=-1, return_path=False, drop_last=True):
+    basetransform = [
+            transforms.Lambda(lambda pil_image: center_crop_arr(pil_image, args.img_size)),
+            transforms.ToTensor(),
+            transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]),
+    ]
+    transform_train = transforms.Compose(basetransform)
+    transform_aug = transforms.Compose(moco_aug(args.img_size, 0) + basetransform)
+    input_transform = TwoCropsTransform(transform_train, transform_aug)
+    dataset_train = ListDataset(
+        args.data_path,
+        data_list="data/train.txt",
+        transform=input_transform,
+        loader_name="img_loader" if not args.use_cached_tokens else "npz_loader",
+        return_label=True,
+        return_path=return_path,
+        should_flip=should_flip,
+    )
+    logger.info(f"Train dataset size: {len(dataset_train)}")
+
+    sampler_train = torch.utils.data.DistributedSampler(
+        dataset_train,
+        num_replicas=distributed.get_world_size(),
+        rank=distributed.get_global_rank(),
+        shuffle=True,
+    )
+    data_loader_train = torch.utils.data.DataLoader(
+        dataset_train,
+        sampler=sampler_train,
+        batch_size=args.batch_size if batch_size < 0 else batch_size,
+        num_workers=args.num_workers,
+        pin_memory=args.pin_mem,
+        drop_last=drop_last,
+    )
+    return data_loader_train
+
+
+def create_cache_train_dataloader(args, should_flip=True, batch_size=-1, return_path=False, drop_last=True):
+
+    dataset_train = PrecomputedDataset(
+        args.data_path,
+        should_flip=should_flip,
+    )
+    logger.info(f"Train dataset size: {len(dataset_train)}")
+
+    sampler_train = torch.utils.data.DistributedSampler(
+        dataset_train,
+        num_replicas=distributed.get_world_size(),
+        rank=distributed.get_global_rank(),
+        shuffle=True,
+    )
+    data_loader_train = torch.utils.data.DataLoader(
+        dataset_train,
+        sampler=sampler_train,
+        batch_size=args.batch_size if batch_size < 0 else batch_size,
+        num_workers=args.num_workers,
+        pin_memory=args.pin_mem,
+        drop_last=drop_last,
+    )
+    return data_loader_train
 
 def create_train_dataloader(args, should_flip=True, batch_size=-1, return_path=False, drop_last=True):
     transform_train = transforms.Compose(
@@ -48,6 +109,44 @@ def create_train_dataloader(args, should_flip=True, batch_size=-1, return_path=F
     )
     return data_loader_train
 
+def create_precompute_dataloader(args, batch_size=-1, return_path=False):
+    transform_train = transforms.Compose(
+        [
+            transforms.RandomHorizontalFlip(p=1.0),
+            transforms.Lambda(lambda pil_image: center_crop_arr(pil_image, args.img_size)),
+            transforms.ToTensor(),
+            transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]),
+        ]
+    )
+    transform_train2 = transforms.Compose(
+        [
+            transforms.RandomHorizontalFlip(p=0.0),
+            transforms.Lambda(lambda pil_image: center_crop_arr(pil_image, args.img_size)),
+            transforms.ToTensor(),
+            transforms.Normalize([0.5, 0.5, 0.5], [0.5, 0.5, 0.5]),
+        ]
+    )
+    input_transform = TwoCropsTransform(transform_train, transform_train2)
+    dataset_train = ListDataset(
+        args.data_path,
+        data_list="data/train.txt",
+        transform=input_transform,
+        loader_name="img_loader" if not args.use_cached_tokens else "npz_loader",
+        return_label=True,
+        return_path=return_path,
+        should_flip=False,
+    )
+    logger.info(f"Train dataset size: {len(dataset_train)}")
+
+    data_loader_train = torch.utils.data.DataLoader(
+        dataset_train,
+        batch_size=args.batch_size if batch_size < 0 else batch_size,
+        num_workers=args.num_workers,
+        pin_memory=args.pin_mem,
+        drop_last=False,
+        shuffle=False,
+    )
+    return data_loader_train
 
 def create_val_dataloader(args):
     transform_val = transforms.Compose(
@@ -138,6 +237,7 @@ def create_generation_model(args):
         else:
             raise ValueError(f"Unsupported tokenizer {args.tokenizer}")
         if args.load_tokenizer_from is not None:
+            # assert not args.use_ema_tokenizer
             logger.info(f"[Tokenizer] Loading tokenizer from: {args.load_tokenizer_from}")
             weights = torch.load(args.load_tokenizer_from, weights_only=False, map_location="cpu")
             if args.use_ema_tokenizer and "model_ema" in weights:

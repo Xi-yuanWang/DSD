@@ -371,6 +371,7 @@ class Decoder(nn.Module):
 
 class DiagonalGaussianDistribution(object):
     def __init__(self, parameters, deterministic=False, channel_dim=1):
+        self.channel_dim = channel_dim
         self.parameters = parameters.float()
         self.mean, self.logvar = torch.chunk(parameters, 2, dim=channel_dim)
         self.sum_dims = tuple(range(1, self.mean.dim()))
@@ -380,6 +381,12 @@ class DiagonalGaussianDistribution(object):
         self.var = torch.exp(self.logvar)
         if self.deterministic:
             self.var = self.std = torch.zeros_like(self.mean).to(device=self.parameters.device)
+
+    def chunk(self):
+        B = self.parameters.shape[0]
+        ret1 = DiagonalGaussianDistribution(self.parameters[:B//2], self.deterministic, self.channel_dim)
+        ret2 = DiagonalGaussianDistribution(self.parameters[B//2:], self.deterministic, self.channel_dim)
+        return ret1, ret2
 
     @torch.autocast("cuda", enabled=False)
     def sample(self):
@@ -579,11 +586,11 @@ class DiffusersAutoencoderKL(nn.Module):
         self.name = name if name is not None else "autoencoder"
         if name == "sdvae":
             self.vae: DiffusersAutoencoderKLBackbone = DiffusersAutoencoderKLBackbone.from_pretrained(
-                f"stabilityai/sd-vae-ft-ema"
+                f"stabilityai/sd-vae-ft-ema", cache_dir="cache/sd-vae"
             )
         elif name == "eqvae":
             self.vae: DiffusersAutoencoderKLBackbone = DiffusersAutoencoderKLBackbone.from_pretrained(
-                f"zelaki/eq-vae-ema"
+                f"zelaki/eq-vae-ema", cache_dir="cache/eq-vae"
             )
         self.vae.eval()
         self.scale_factor = scale_factor
@@ -603,6 +610,11 @@ class DiffusersAutoencoderKL(nn.Module):
         return self.normalize_z(sample)
 
     def encode(self, x):
+        posterior = self.vae.encode(x).latent_dist
+        return posterior
+
+    def encode_into_posteriors(self, x):
+        # just for naming compatibility with other tokenizers
         posterior = self.vae.encode(x).latent_dist
         return posterior
 
@@ -733,3 +745,4 @@ def eq_vae(load_ckpt=True, load_from=None, gamma=0.0) -> DiffusersAutoencoderKL:
 
 
 VAE_models = {"marvae": mar_vae, "vavae": va_vae, "sdvae": sd_vae, "eqvae": eq_vae}
+

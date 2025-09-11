@@ -183,7 +183,7 @@ class Encoder(nn.Module):
         x = x.reshape(bsz, chans, h_ * patch_size, w_ * patch_size)
         return x
 
-    def mae_random_masking(self, x: Tensor, mask_ratio: float = -1):
+    def mae_random_masking(self, x: Tensor, mask_ratio: float = -1, aug: bool=False):
         """apply masked autoencoding random masking."""
         bsz, seq_len, chans = x.shape
         # mask: 0 for visible, 1 for masked
@@ -196,7 +196,12 @@ class Encoder(nn.Module):
             mask_ratio = max(0.0, random.uniform(-0.1, self.mask_ratio))
 
         len_keep = int(np.ceil(seq_len * (1 - mask_ratio)))
-        noise = torch.rand(bsz, seq_len, device=x.device)
+        if aug:
+            noise = torch.rand(bsz//2, seq_len, device=x.device)
+            noise = torch.concat((noise, noise), dim=0)
+        else:
+            noise = torch.rand(bsz, seq_len, device=x.device)
+        
         ids_shuffle = torch.argsort(noise, dim=1)
         ids_restore = torch.argsort(ids_shuffle, dim=1)
         ids_keep = ids_shuffle[:, :len_keep]
@@ -207,12 +212,14 @@ class Encoder(nn.Module):
         mask = torch.ones(bsz, seq_len, device=x.device)
         mask[:, :len_keep] = 0
         mask = torch.gather(mask, dim=1, index=ids_restore)
+        if aug:
+            ids_restore = ids_restore[:bsz//2]
         return x_visible, mask, ids_restore, rope_visible
 
-    def forward(self, x: Tensor, mask_ratio: float = -1):
+    def forward(self, x: Tensor, mask_ratio: float = -1, aug: bool=False):
         """forward pass through encoder."""
         x = self.patch_embed(x) + self.positional_embedding
-        x, _, ids_restore, rope = self.mae_random_masking(x, mask_ratio=mask_ratio)
+        x, _, ids_restore, rope = self.mae_random_masking(x, mask_ratio=mask_ratio, aug=aug)
 
         x = self.ln_pre(x)
         for block in self.transformer:
@@ -423,9 +430,9 @@ class DeTok(nn.Module):
         z = self.encoder(x, mask_ratio=0.0)[0]
         return self.to_posteriors(z)
 
-    def encode(self, x: Tensor, sampling: bool = False, mask_ratio: float = -1, noise_level: float = -1.0):
+    def encode(self, x: Tensor, sampling: bool = False, mask_ratio: float = -1, noise_level: float = -1.0, aug: bool=False):
         """encode image into latent tokens."""
-        z, ids_restore = self.encoder(x, mask_ratio=mask_ratio)
+        z, ids_restore = self.encoder(x, mask_ratio=mask_ratio, aug=aug)
 
         posteriors = self.to_posteriors(z)
         z_latents = posteriors.sample() if sampling else posteriors.mean
@@ -446,9 +453,18 @@ class DeTok(nn.Module):
 
         return z_latents, posteriors, ids_restore
 
-    def forward(self, x: Tensor):
+    def forward(self, x: Tensor, x_aug: Tensor=None):
         """forward pass through the entire model."""
-        z_latents, result_dict, ids_restore = self.encode(x, sampling=self.training)
+        '''
+        assert x.shape == x_aug.shape
+        '''
+        aug= x_aug is not None
+        B = x.shape[0]
+        if aug:
+            x = torch.concat((x, x_aug), dim=0)
+        z_latents, result_dict, ids_restore = self.encode(x, sampling=self.training, aug=aug)
+        if aug:
+            z_latents = z_latents[:B]
         decoded = self.decoder(z_latents, ids_restore=ids_restore)
         return decoded, result_dict
 
@@ -470,6 +486,11 @@ class DeTok(nn.Module):
         z = DiagonalGaussianDistribution(moments, channel_dim=-1).sample()
         z = self.normalize_z(z)
         return rearrange(z, "b (h w) c -> b c h w", h=self.seq_h)
+    
+    def mean_std_to_token(self, x) -> Tensor:
+        """sample from latent moments."""
+        x = self.normalize_z(x)
+        return rearrange(x, "b (h w) c -> b c h w", h=self.seq_h)
 
     @torch.inference_mode()
     def reconstruct(self, x: Tensor) -> Tensor:

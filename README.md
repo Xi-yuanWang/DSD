@@ -128,6 +128,9 @@ torchrun --nproc_per_node=8 --nnodes=$num_nodes --node_rank=${NODE_RANK} --maste
     --entity $YOUR_WANDB_ENTITY --enable_wandb
 ```
 
+CUDA_VISIBLE_DEVICES=2,3,4,5,6,7 nohup torchrun main_contrast.py --project contrast --exp_name contrast_debug --auto_resume --load_from released_model/detok-BB-gamm3.0-m0.7-decoder_tuned.pth  --batch_size 32 --model detok_BB --gamma 3.0 --mask_ratio 0.7 --online_eval --epochs 50 --discriminator_start_epoch 100 --data_path /data1/prune/imagenet/train > debug.out &
+
+
 Decoder fine-tuning:
 ```bash
 project=tokenizer_training
@@ -150,6 +153,27 @@ torchrun --nproc_per_node=8 --nnodes=$num_nodes --node_rank=${NODE_RANK} --maste
     --data_path ./data/imagenet/train \
     --entity $YOUR_WANDB_ENTITY --enable_wandb
 ```
+
+CUDA_VISIBLE_DEVICES=6 nohup python precompute.py --batch_size 4096 --model detok_BB --load_from work_dirs/contrast/contrast_debug/checkpoints/epoch_0003.pth --gamma 0.0 --mask_ratio 0.0 --blr 5e-5 --data_path /data/imagenet/train/ > precompute.out &
+
+CUDA_VISIBLE_DEVICES=1 nohup python precompute.py --batch_size 4096 --model detok_BB --load_from released_model/detok-BB-gamm3.0-m0.7.pth --gamma 0.0 --mask_ratio 0.0 --blr 5e-5 --data_path /data/imagenet/train/ > precompute.baseline.out &
+
+CUDA_VISIBLE_DEVICES=0 python precompute.py --batch_size 4096 --model detok_BB --load_from released_model/detok-BB-gamm3.0-m0.7.pth --gamma 0.0 --mask_ratio 0.0 --blr 5e-5 --data_path /data1/prune/imagenet/train 
+CUDA_VISIBLE_DEVICES=0 nohup python precompute.py --batch_size 256 --model vavae --gamma 0.0 --mask_ratio 0.0 --blr 5e-5 --data_path /data1/prune/imagenet/train >  vavae.out &
+CUDA_VISIBLE_DEVICES=1 nohup python precompute.py --batch_size 256 --model sdvae  --gamma 0.0 --mask_ratio 0.0 --blr 5e-5 --data_path /data1/prune/imagenet/train >  sdvae.out &
+
+CUDA_VISIBLE_DEVICES=1 nohup python precompute.py --batch_size 256 --model marvae  --gamma 0.0 --mask_ratio 0.0 --blr 5e-5 --data_path /data1/prune/imagenet/train >  marvae.out &
+CUDA_VISIBLE_DEVICES=0 nohup python precompute.py --batch_size 256 --model eqvae  --gamma 0.0 --mask_ratio 0.0 --blr 5e-5 --data_path /data1/prune/imagenet/train >  eqvae.out &
+
+CUDA_VISIBLE_DEVICES=0 torchrun --nproc_per_node=1 --master_port=29501 main_reconstruction.py --batch_size 1 --model detok_BB --load_from released_model/detok-BB-gamm3.0-m0.7.pth --online_eval --train_decoder_only --perceptual_weight 0.1 --gamma 0.0 --mask_ratio 0.0 --blr 5e-5 --warmup_rate 0.05 --epochs 100 --discriminator_start_epoch 0 --data_path /data1/prune/imagenet/train --vis_only
+
+CUDA_VISIBLE_DEVICES=0 torchrun --nproc_per_node=1 --master_port=29501 main_reconstruction.py --batch_size 1 --model vavae --online_eval --train_decoder_only --perceptual_weight 0.1 --gamma 0.0 --mask_ratio 0.0 --blr 5e-5 --warmup_rate 0.05 --epochs 100 --discriminator_start_epoch 0 --data_path /data1/prune/imagenet/train --vis_only
+
+CUDA_VISIBLE_DEVICES=0 torchrun --nproc_per_node=1 --master_port=29501 main_reconstruction.py --batch_size 1 --model eqvae --online_eval --train_decoder_only --perceptual_weight 0.1 --gamma 0.0 --mask_ratio 0.0 --blr 5e-5 --warmup_rate 0.05 --epochs 100 --discriminator_start_epoch 0 --data_path /data1/prune/imagenet/train --vis_only
+
+CUDA_VISIBLE_DEVICES=0 torchrun --nproc_per_node=1 --master_port=29501 main_reconstruction.py --batch_size 1 --model marvae --online_eval --train_decoder_only --perceptual_weight 0.1 --gamma 0.0 --mask_ratio 0.0 --blr 5e-5 --warmup_rate 0.05 --epochs 100 --discriminator_start_epoch 0 --data_path /data1/prune/imagenet/train --vis_only
+
+CUDA_VISIBLE_DEVICES=0 torchrun --nproc_per_node=1 --master_port=29501 main_reconstruction.py --batch_size 1 --model sdvae --online_eval --train_decoder_only --perceptual_weight 0.1 --gamma 0.0 --mask_ratio 0.0 --blr 5e-5 --warmup_rate 0.05 --epochs 100 --discriminator_start_epoch 0 --data_path /data1/prune/imagenet/train --vis_only
 
 ### 2. Generative Model Training
 
@@ -203,6 +227,12 @@ torchrun --nproc_per_node=8 --nnodes=$num_nodes --node_rank=${NODE_RANK} --maste
     --data_path ./data/imagenet/train \
     --entity $YOUR_WANDB_ENTITY --enable_wandb
 ```
+
+
+CUDA_VISIBLE_DEVICES=1,3,5,7 nohup torchrun --master_port=15901 --nproc_per_node=4 main_diffusion.py --project SiTB --exp_name contrast --auto_resume --batch_size 512 --epochs 100 --use_aligned_schedule --tokenizer detok_BB --use_ema_tokenizer  --load_tokenizer_from work_dirs/contrast/contrast_debug/checkpoints/epoch_0003.pth --model SiT_base --num_sampling_steps 250 --vis_freq 10 --online_eval --eval_freq 10 --num_images 1000 --eval_bsz 256 --data_path precompute_latent/detok_BB.contrast.precompute.safetensors > SiTB.contrast.out &
+
+CUDA_VISIBLE_DEVICES=0,2,4,6 nohup torchrun --nproc_per_node=4 main_diffusion.py --project SiTB --exp_name baseline --auto_resume --batch_size 512 --epochs 100 --use_aligned_schedule --tokenizer detok_BB --use_ema_tokenizer  --load_tokenizer_from released_model/detok-BB-gamm3.0-m0.7.pth --model SiT_base --num_sampling_steps 250 --vis_freq 10 --online_eval --eval_freq 10 --num_images 1000 --eval_bsz 256 --data_path precompute_latent/detok_BB.precompute.safetensors > SiTB.baseline.out &
+
 
 ### 3. Training with the released DeTok
 

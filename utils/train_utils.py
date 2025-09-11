@@ -90,6 +90,115 @@ def setup(args: argparse.Namespace):
     return wandb_logger
 
 
+@torch.inference_mode()
+def vis_precompute_debug(
+    args: argparse.Namespace,
+    tokenizer: torch.nn.Module,
+    data_loader: torch.utils.data.DataLoader,
+):
+    for step, data_dict in enumerate(data_loader):
+        # calibrate 1 epoch = 1000 iterations regardless of batch size
+
+        x, labels = data_dict["img"], data_dict["label"]
+        x = tokenizer.mean_std_to_token(x.cuda())
+        reconstructed_images = tokenizer.detokenize(x)
+        reconstructed_images = dist.concat_all_gather(reconstructed_images).cpu()
+        if dist.is_main_process():
+            to_zip = []
+            to_zip.append(reconstructed_images)
+            interleaved_images = torch.cat(
+                [torch.stack(tensors, dim=0) for tensors in zip(*to_zip)],
+                dim=0,
+            ).view(-1, *reconstructed_images.shape[1:])
+            row_mult = 1 if len(to_zip) >= 8 else 4
+            grid = torchvision.utils.make_grid(
+                interleaved_images, nrow=len(to_zip) * row_mult, padding=8, pad_value=1
+            )
+            outpath = os.path.join(args.vis_dir, f"debug.jpg")
+            torchvision.utils.save_image(grid, outpath)
+            logger.info(f"Saved visualization at {outpath}")
+
+        torch.distributed.barrier()
+        torch.cuda.empty_cache()
+
+        exit()
+
+def train_one_epoch_generator_cache(
+    args: argparse.Namespace,
+    model: torch.nn.Module,
+    data_loader: torch.utils.data.DataLoader,
+    optimizer: torch.optim.Optimizer,
+    loss_scaler: misc.NativeScalerWithGradNormCount,
+    wandb_logger: WandbLogger | None,
+    epoch: int,
+    ema_model: torch.nn.Module,
+    tokenizer: torch.nn.Module | None = None,
+):
+    model.train(True)
+    metric_file = os.path.join(args.log_dir, "training_metrics.json")
+    metric_logger = MetricLogger(delimiter="  ", output_file=metric_file, prefetch=True)
+    metric_logger.add_meter("lr", SmoothedValue(1, "{value:.6f}"))
+    metric_logger.add_meter("samples/s/gpu", SmoothedValue(args.print_freq, "{avg:.2f}"))
+    steps_per_epoch = len(data_loader)
+    header = f"Epoch: [{epoch}]"
+    logger.info(f"log dir: {args.log_dir}")
+    start_time = time.perf_counter()
+
+    for step, data_dict in enumerate(metric_logger.log_every(data_loader, args.print_freq, header)):
+        # calibrate 1 epoch = 1000 iterations regardless of batch size
+        frac_epoch = step / steps_per_epoch + epoch  # fraction of the current epoch
+        calib_global_step = int(frac_epoch * 1000)
+        tokenization_time = 0.0
+
+        x, labels = data_dict["img"], data_dict["label"]
+
+        x = tokenizer.mean_std_to_token(x)
+
+        misc.adjust_learning_rate(optimizer, frac_epoch, args)
+        # forward pass
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            loss = model(x, labels)
+            loss_value = loss.item()
+
+        # backward pass
+        grad_norm = loss_scaler(loss, optimizer, args.grad_clip, model.parameters())
+        optimizer.zero_grad(set_to_none=True)
+
+        # update ema model
+        ema_model.step(model)
+
+        torch.cuda.synchronize()
+
+        # log metrics
+        loss_value_reduced = dist.all_reduce_mean(loss_value)
+        psnr = -10 * np.log10(loss_value_reduced)
+        samples_per_second_per_gpu = args.batch_size * (step + 1) / (time.perf_counter() - start_time)
+        samples_per_second = samples_per_second_per_gpu * args.world_size
+        metric_logger.update(
+            loss=loss_value_reduced,
+            psnr=psnr,
+            grad_norm=grad_norm,
+            lr=optimizer.param_groups[0]["lr"],
+            tokenization=tokenization_time,
+            **{"samples/s/gpu": samples_per_second_per_gpu, "samples/s": samples_per_second},
+        )
+        if wandb_logger is not None and step % args.print_freq == 0:
+            log_dict = {
+                "psnr": psnr,
+                "loss": loss_value_reduced,
+                "lr": optimizer.param_groups[0]["lr"],
+                "grad_norm": grad_norm,
+                "tokenization": tokenization_time,
+                "samples_per_sec_per_gpu": samples_per_second_per_gpu,
+                "samples_per_sec": samples_per_second,
+            }
+            wandb_logger.update(log_dict, step=calib_global_step)
+
+    metric_logger.synchronize_between_processes()
+    logger.info(f"Averaged stats: {metric_logger}")
+    return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
+
+
 def train_one_epoch_generator(
     args: argparse.Namespace,
     model: torch.nn.Module,
@@ -235,6 +344,150 @@ def train_one_epoch_tokenizer(
                     autoencoder_logs[k] = dist.all_reduce_mean(v)
 
             loss = ae_loss
+            loss_dict.update(autoencoder_logs)
+
+        # backward pass for generator
+        grad_norm = loss_scaler(loss, optimizer, args.grad_clip, model.parameters())
+
+        # update ema model
+        ema_model.step(model)
+
+        # train discriminator if needed
+        discriminator_logs = {}
+        if epoch >= args.discriminator_start_epoch:
+            # this loss module assumes that both x and reconstructed are in [0, 1]
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                discriminator_loss, loss_dict_discriminator = loss_fn(
+                    targets, reconstructions, posteriors, epoch, mode="discriminator"
+                )
+
+            # Gather the losses across all processes for logging
+            for k, v in loss_dict_discriminator.items():
+                if k in ["logits_real", "logits_fake"]:
+                    discriminator_logs[k] = v.cpu().item() if isinstance(v, Tensor) else v
+                else:
+                    discriminator_logs[k] = dist.all_reduce_mean(v)
+
+            loss_dict.update(discriminator_logs)
+
+            discriminator_grad_norm = discriminator_loss_scaler(
+                discriminator_loss,
+                discriminator_optimizer,
+                args.grad_clip,
+                loss_fn.parameters(),
+            )
+        else:
+            discriminator_grad_norm = 0.0
+
+        # Synchronize and log metrics
+        torch.cuda.synchronize()
+        loss_dict_reduced = {k: dist.all_reduce_mean(v) for k, v in loss_dict.items()}
+        loss_dict_reduced.pop("total_loss", None)
+        total_loss_reduced = sum(loss for k, loss in loss_dict_reduced.items() if "loss" in k)
+
+        # Update metrics
+        samples_per_second_per_gpu = args.batch_size * (step + 1) / (time.perf_counter() - start_time)
+        samples_per_second = samples_per_second_per_gpu * args.world_size
+
+        metric_logger.update(
+            loss=total_loss_reduced,
+            grad_norm=grad_norm,
+            discriminator_grad_norm=discriminator_grad_norm,
+            lr=optimizer.param_groups[0]["lr"],
+            **loss_dict_reduced,
+            **{"samples/s/gpu": samples_per_second_per_gpu, "samples/s": samples_per_second},
+        )
+
+        # Log to writer
+        if wandb_logger is not None and step % args.print_freq == 0:
+            log_dict = {
+                "loss": total_loss_reduced,
+                **loss_dict_reduced,
+                "lr": optimizer.param_groups[0]["lr"],
+                "grad_norm": grad_norm,
+                "discriminator_grad_norm": discriminator_grad_norm,
+                "samples_per_sec_per_gpu": samples_per_second_per_gpu,
+                "samples_per_sec": samples_per_second,
+            }
+            wandb_logger.update(log_dict, step=calib_global_step)
+
+    metric_logger.synchronize_between_processes()
+    logger.info(f"Averaged stats: {metric_logger}")
+    return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
+
+
+# @torch.compile
+def InfoNCE(x1: Tensor, x2: Tensor):
+    '''
+    x1: (B, L, d)
+    x2: (B, L, d)
+    '''
+    x1, x2 = x1.flatten(1, -1), x2.flatten(1, -1)
+    N, D = x1.shape
+    l2 = x1.square().mean(dim=-1, keepdim=True) + x2.square().mean(dim=-1) - 2 * ((1/D) * x1) @ x2.T
+    sim = -F.layer_norm(l2, (N, ))
+    loss = F.cross_entropy(sim, torch.arange(N, device=x1.device))
+    return loss
+
+def train_one_epoch_tokenizer_contrast(
+    args: argparse.Namespace,
+    model: torch.nn.Module,
+    data_loader: torch.utils.data.DataLoader,
+    optimizer: torch.optim.Optimizer,
+    loss_scaler: misc.NativeScalerWithGradNormCount,
+    wandb_logger: WandbLogger | None,
+    epoch: int,
+    ema_model: torch.nn.Module,
+    loss_fn: torch.nn.Module,
+    discriminator_optimizer: torch.optim.Optimizer,
+    discriminator_loss_scaler: misc.NativeScalerWithGradNormCount,
+):
+    model.train(True)
+    metric_file = os.path.join(args.log_dir, "training_metrics.json")
+    metric_logger = MetricLogger(delimiter="  ", output_file=metric_file, prefetch=True)
+    metric_logger.add_meter("lr", SmoothedValue(1, "{value:.6f}"))
+    metric_logger.add_meter("samples/s/gpu", SmoothedValue(args.print_freq, "{avg:.2f}"))
+    steps_per_epoch = len(data_loader)
+    header = f"Epoch: [{epoch}]"
+    logger.info(f"log dir: {args.log_dir}")
+    start_time = time.perf_counter()
+
+    for step, data_dict in enumerate(metric_logger.log_every(data_loader, args.print_freq, header)):
+        # calibrate 1 epoch = 1000 iterations regardless of batch size
+        frac_epoch = step / steps_per_epoch + epoch  # fraction of the current epoch
+        calib_global_step = int(frac_epoch * 1000)
+        x = data_dict["img"]
+
+        x_aug = data_dict["img_aug"]
+
+        optimizer.zero_grad(set_to_none=True)
+        discriminator_optimizer.zero_grad(set_to_none=True)
+
+        # Adjust learning rates
+        misc.adjust_learning_rate(optimizer, frac_epoch, args)
+        misc.adjust_learning_rate(discriminator_optimizer, frac_epoch, args)
+
+        # Forward pass and generator loss
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            results = model(x, x_aug=x_aug)
+            reconstructions, posteriors = results
+            posteriors, aug_posteriors = posteriors.chunk()
+            # Normalize inputs to [0, 1] range for loss function
+            targets = x * 0.5 + 0.5
+            reconstructions = reconstructions * 0.5 + 0.5
+            ae_loss, loss_dict = loss_fn(targets, reconstructions, posteriors, epoch, "generator")
+
+            loss_dict["contrast_loss"] = InfoNCE(posteriors.sample(), aug_posteriors.sample())
+
+            # Process loss dictionary
+            autoencoder_logs = {}
+            for k, v in loss_dict.items():
+                if k in ["discriminator_factor", "d_weight"]:
+                    autoencoder_logs[k] = v.cpu().item() if isinstance(v, Tensor) else v
+                else:
+                    autoencoder_logs[k] = dist.all_reduce_mean(v)
+
+            loss = ae_loss + loss_dict["contrast_loss"]
             loss_dict.update(autoencoder_logs)
 
         # backward pass for generator
@@ -1030,3 +1283,80 @@ def collect_tokenizer_stats(
             logger.error(f"failed to cache statistics: {e}")
 
     return global_stats
+
+from models.detok import DeTok
+@torch.inference_mode()
+def precompute_encoding(
+    args: argparse.Namespace,
+    model: DeTok,#torch.nn.Module,
+    ema_model: torch.nn.Module,
+    dataloader_train: torch.utils.data.DataLoader,
+    epoch: int = 0,
+    wandb_logger: WandbLogger | None = None,
+    use_ema: bool = True,
+):
+    """
+    Evaluates the tokenizer (or the reconstruction capability of the model) by:
+      1. Reconstructing images
+      2. Computing PSNR in PyTorch
+      3. Saving reconstructed images as PNG
+      4. Gathering and logging metrics (PSNR, FID, IS, etc.)
+    """
+    model.eval()
+
+    per_gpu_bsz = args.eval_bsz
+    n_batches = len(dataloader_train)
+    device = torch.device("cuda")
+
+    torch.cuda.empty_cache()
+
+    samples_per_gpu = per_gpu_bsz * n_batches
+
+    if use_ema:
+        logger.info("Using EMA model for evaluation.")
+        ema_model.store(model)
+        ema_model.copy_to(model)
+
+
+    ids = []
+    means = []
+    stds = []
+    ys = []
+    for cur_idx, data_dict in tqdm(
+        enumerate(dataloader_train), total=n_batches, 
+    ):
+        tmeans = []
+        tstds = []
+        label = data_dict["label"]
+        for key in ["img", "img_aug"]:
+            images = data_dict[key].to(device)
+            
+
+            # reconstruct images as float tensors in [0,1], shape [B, C, H, W]
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                postorier = model.encode_into_posteriors(images)
+                mean, std = postorier.mean, postorier.std
+            tmeans.append(mean)
+            tstds.append(std)
+        # count how many images we've processed so far
+        mean = torch.stack(tmeans, dim=1)
+        std = torch.stack(tstds, dim=1)
+        means.append(mean.cpu())
+        stds.append(std.cpu())
+        ys.append(label)
+        torch.cuda.empty_cache()
+
+    mean = torch.concat(means, dim=0)
+    std = torch.concat(stds, dim=0)
+    y = torch.concat(ys, dim=0)
+    # --------------------------------------------------------------
+    # Synchronize across processes before collecting final metrics
+    # --------------------------------------------------------------
+
+    # Restore EMA parameters
+    if use_ema:
+        ema_model.restore(model)
+
+
+    torch.cuda.empty_cache()
+    return mean, std, y

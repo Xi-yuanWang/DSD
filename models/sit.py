@@ -198,7 +198,8 @@ class SiT(nn.Module):
         half_eps = uncond_eps + cfg_scale * (cond_eps - uncond_eps)
         eps = torch.cat([half_eps, half_eps], dim=0)
         return torch.cat([eps, rest], dim=1)
-
+    
+    @torch.compile
     def forward(self, x, y):
         """forward pass for training."""
         loss_dict = self.transport.training_losses(self.net, x, dict(y=y))
