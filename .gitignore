@@ -8,7 +8,7 @@ data
 work_dirs/
 *.mp4
 *draft*
-pretrained_models/
+pretrained_models
 code.txt
 
 
@@ -168,5 +168,5 @@ compile_commands.json
 
 # modelling/
 legacy/
-released_model/
+released_model
 scripts/
