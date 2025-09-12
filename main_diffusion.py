@@ -119,14 +119,14 @@ def main(args: argparse.Namespace) -> int:
 
         # periodic visualization
         if (epoch + 1) % args.vis_freq == 0:
-            visualize_generator(args, model_wo_ddp, ema_model, tokenizer, epoch + 1)
+            visualize_generator(args, model_wo_ddp, ema_model, tokenizer, epoch + 1, use_emas=[False])
 
         # online evaluation
         if args.online_eval and (epoch + 1) % args.eval_freq == 0:
             torch.cuda.empty_cache()
             evaluate_generator(
                 args, model_wo_ddp, ema_model, tokenizer, epoch + 1, wandb_logger,
-                use_ema=True, num_images=args.num_images_for_eval_and_search, cfg=args.cfg
+                use_ema=False, num_images=args.num_images_for_eval_and_search, cfg=args.cfg
             )
 
     # final evaluation
@@ -144,7 +144,7 @@ def main(args: argparse.Namespace) -> int:
         for cfg in cfg_list:
             fid_dict[cfg] = evaluate_generator(
                 args, model_wo_ddp, ema_model, tokenizer, args.epochs + 1, wandb_logger,
-                use_ema=True, cfg=cfg, num_images=args.num_images_for_eval_and_search
+                use_ema=False, cfg=cfg, num_images=args.num_images_for_eval_and_search
             )
         # find best cfg value and broadcast to all ranks
         if distributed.is_main_process():
@@ -166,13 +166,13 @@ def main(args: argparse.Namespace) -> int:
     args.num_iter = 128 if args.tokenizer == "maetok-b-128" else 256
     evaluate_generator(
         args, model_wo_ddp, ema_model, tokenizer, args.epochs + 1, wandb_logger,
-        use_ema=True, cfg=best_cfg, num_images=args.num_images
+        use_ema=False, cfg=best_cfg, num_images=args.num_images
     )
 
     # additional evaluation with cfg=1.0
     evaluate_generator(
         args, model_wo_ddp, ema_model, tokenizer, args.epochs + 1, wandb_logger,
-        use_ema=True, cfg=1.0, num_images=args.num_images
+        use_ema=False, cfg=1.0, num_images=args.num_images
     )
 
     return 0

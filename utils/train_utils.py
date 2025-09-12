@@ -443,7 +443,7 @@ def train_one_epoch_tokenizer_contrast(
     discriminator_loss_scaler: misc.NativeScalerWithGradNormCount,
     #cons_type: Literal["x0x1", "x0x2", "x1x2"],# x0 for noised emb, x1 for no noise emb, x2 for auged no noise emb
 ):
-    cons_type: Literal["x0x1", "x0x2", "x1x2"] = args.cons_type
+    cons_type: Literal["x0x1", "x0x2", "x1x2", "no"] = args.cons_type
     model.train(True)
     metric_file = os.path.join(args.log_dir, "training_metrics.json")
     metric_logger = MetricLogger(delimiter="  ", output_file=metric_file, prefetch=True)
@@ -495,7 +495,7 @@ def train_one_epoch_tokenizer_contrast(
             elif cons_type == "x1x2":
                 loss_dict["contrast_loss"] = InfoNCE(x1, x2)
             else:
-                raise NotImplementedError
+                loss_dict["contrast_loss"] = 0. * InfoNCE(x0, x1)
 
             # Process loss dictionary
             autoencoder_logs = {}

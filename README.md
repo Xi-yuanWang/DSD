@@ -128,9 +128,6 @@ torchrun --nproc_per_node=8 --nnodes=$num_nodes --node_rank=${NODE_RANK} --maste
     --entity $YOUR_WANDB_ENTITY --enable_wandb
 ```
 
-CUDA_VISIBLE_DEVICES=0,1,2,3 nohup torchrun --nproc_per_node=4 --master_port=15901 main_contrast.py  --project contrast --exp_name x0x1 --cons_type x0x1 --auto_resume --load_from released_model/detok-BB-gamm3.0-m0.7-decoder_tuned.pth  --batch_size 64 --model detok_BB --gamma 3.0 --mask_ratio 0.7 --online_eval --epochs 50 --discriminator_start_epoch 100 --data_path /data/imagenet/train/ > contrast.x0x1.out &
-
-
 Decoder fine-tuning:
 ```bash
 project=tokenizer_training
@@ -153,6 +150,18 @@ torchrun --nproc_per_node=8 --nnodes=$num_nodes --node_rank=${NODE_RANK} --maste
     --data_path ./data/imagenet/train \
     --entity $YOUR_WANDB_ENTITY --enable_wandb
 ```
+CUDA_VISIBLE_DEVICES=0,1,2,4,5,6 nohup torchrun --nproc_per_node=6 --master_port=15901 main_contrast.py  --project contrast --exp_name x0x1 --cons_type x0x1 --auto_resume --load_from released_model/detok-BB-gamm3.0-m0.7-decoder-finetune.pth  --batch_size 96 --model detok_BB --gamma 3.0 --mask_ratio 0.7 --online_eval --epochs 50 --discriminator_start_epoch 0 --blr 5e-5 --warmup_rate 0.05 --ema_rate 0.99 --data_path /data/imagenet/train/ > contrast.x0x1.out &
+
+CUDA_VISIBLE_DEVICES=0,1 nohup torchrun --nproc_per_node=2 --master_port=15899 main_contrast.py  --project contrast --exp_name x0x2 --cons_type x0x2 --auto_resume --load_from released_model/detok-BB-gamm3.0-m0.7.pth  --batch_size 96 --model detok_BB --gamma 3.0 --mask_ratio 0.7 --online_eval --epochs 50 --discriminator_start_epoch 0 --blr 5e-5 --warmup_rate 0.05 --ema_rate 0.99 --data_path /data/imagenet/train/ > contrast.x0x2.out &
+
+CUDA_VISIBLE_DEVICES=2,4 nohup torchrun --nproc_per_node=2 --master_port=15898 main_contrast.py  --project contrast --exp_name x1x2 --cons_type x1x2 --auto_resume --load_from released_model/detok-BB-gamm3.0-m0.7.pth  --batch_size 96 --model detok_BB --gamma 3.0 --mask_ratio 0.0 --online_eval --epochs 50 --discriminator_start_epoch 0 --blr 1e-5 --warmup_rate 0.05 --ema_rate 0.99 --data_path /data/imagenet/train/ > contrast.x1x2.out &
+
+
+CUDA_VISIBLE_DEVICES=3 nohup python precompute.py --batch_size 2048 --model detok_BB --load_from work_dirs/contrast/x0x1/checkpoints/epoch_0001.pth --exp_name x0x1_ep1 --gamma 0.0 --mask_ratio 0.0 --blr 5e-5 --data_path /data/imagenet/train/ > precompute.x0x1_ep1.out &
+
+CUDA_VISIBLE_DEVICES=5 nohup python precompute.py --batch_size 2048 --model detok_BB --load_from work_dirs/contrast/x0x1/checkpoints/epoch_0002.pth --exp_name x0x1_ep2 --gamma 0.0 --mask_ratio 0.0 --blr 5e-5 --data_path /data/imagenet/train/ > precompute.x0x1_ep2.out &
+CUDA_VISIBLE_DEVICES=4 nohup python precompute.py --batch_size 2048 --model detok_BB --load_from work_dirs/contrast/x0x1/checkpoints/epoch_0003.pth --exp_name x0x1_ep3 --gamma 0.0 --mask_ratio 0.0 --blr 5e-5 --data_path /data/imagenet/train/ > precompute.x0x1_ep3.out &
+
 
 CUDA_VISIBLE_DEVICES=6 nohup python precompute.py --batch_size 4096 --model detok_BB --load_from work_dirs/contrast/contrast_debug/checkpoints/epoch_0003.pth --gamma 0.0 --mask_ratio 0.0 --blr 5e-5 --data_path /data/imagenet/train/ > precompute.out &
 
@@ -227,6 +236,15 @@ torchrun --nproc_per_node=8 --nnodes=$num_nodes --node_rank=${NODE_RANK} --maste
     --data_path ./data/imagenet/train \
     --entity $YOUR_WANDB_ENTITY --enable_wandb
 ```
+
+CUDA_VISIBLE_DEVICES=7 nohup torchrun --master_port=15904 --nproc_per_node=1 main_diffusion.py --project SiTS --exp_name x0x1_ep1 --auto_resume --batch_size 1024 --epochs 100 --use_aligned_schedule --tokenizer detok_BB --use_ema_tokenizer  --load_tokenizer_from work_dirs/contrast/x0x1/checkpoints/epoch_0001.pth --model SiT_small --num_sampling_steps 250 --vis_freq 10 --online_eval --eval_freq 10 --num_images 1000 --eval_bsz 256 --data_path precompute_latent/detok_BB.x0x1_ep1.precompute.safetensors > SiTS.x0x1_ep1.out &
+
+CUDA_VISIBLE_DEVICES=4 nohup torchrun --master_port=15906 --nproc_per_node=1 main_diffusion.py --project SiTS --exp_name x0x1_ep2 --auto_resume --batch_size 1024 --epochs 100 --use_aligned_schedule --tokenizer detok_BB --use_ema_tokenizer  --load_tokenizer_from work_dirs/contrast/x0x1/checkpoints/epoch_0002.pth --model SiT_small --num_sampling_steps 250 --vis_freq 10 --online_eval --eval_freq 10 --num_images 1000 --eval_bsz 256 --data_path precompute_latent/detok_BB.x0x1_ep2.precompute.safetensors > SiTS.x0x1_ep2.out &
+
+
+CUDA_VISIBLE_DEVICES=5 nohup torchrun --master_port=15907 --nproc_per_node=1 main_diffusion.py --project SiTS --exp_name x0x1_ep3 --auto_resume --batch_size 1024 --epochs 100 --use_aligned_schedule --tokenizer detok_BB --use_ema_tokenizer  --load_tokenizer_from work_dirs/contrast/x0x1/checkpoints/epoch_0003.pth --model SiT_small --num_sampling_steps 250 --vis_freq 10 --online_eval --eval_freq 10 --num_images 1000 --eval_bsz 256 --data_path precompute_latent/detok_BB.x0x1_ep3.precompute.safetensors > SiTS.x0x1_ep3.out &
+
+CUDA_VISIBLE_DEVICES=3 nohup torchrun --master_port=15905 --nproc_per_node=1 main_diffusion.py --project SiTS --exp_name baseline --auto_resume --batch_size 1024 --epochs 100 --use_aligned_schedule --tokenizer detok_BB --use_ema_tokenizer  --load_tokenizer_from released_model/detok-BB-gamm3.0-m0.7.pth --model SiT_small --num_sampling_steps 250 --vis_freq 10 --online_eval --eval_freq 10 --num_images 1000 --eval_bsz 256 --data_path precompute_latent/detok_BB.precompute.safetensors > SiTS.baseline.out &
 
 
 CUDA_VISIBLE_DEVICES=1,3,5,7 nohup torchrun --master_port=15901 --nproc_per_node=4 main_diffusion.py --project SiTB --exp_name contrast --auto_resume --batch_size 512 --epochs 100 --use_aligned_schedule --tokenizer detok_BB --use_ema_tokenizer  --load_tokenizer_from work_dirs/contrast/contrast_debug/checkpoints/epoch_0003.pth --model SiT_base --num_sampling_steps 250 --vis_freq 10 --online_eval --eval_freq 10 --num_images 1000 --eval_bsz 256 --data_path precompute_latent/detok_BB.contrast.precompute.safetensors > SiTB.contrast.out &

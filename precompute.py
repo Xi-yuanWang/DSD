@@ -57,7 +57,7 @@ def main(args: argparse.Namespace) -> int:
         "std": std,
         "y": y
     }
-    save_file(tensors, f"precompute_latent/{args.model}.precompute.safetensors")
+    save_file(tensors, f"precompute_latent/{args.model}.{args.exp_name}.precompute.safetensors")
 
 
 def get_args_parser():
