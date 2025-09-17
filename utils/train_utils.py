@@ -417,7 +417,7 @@ def train_one_epoch_tokenizer(
 
 
 # @torch.compile
-def InfoNCE(x1: Tensor, x2: Tensor):
+def InfoNCE(x1: Tensor, x2: Tensor, ln: bool):
     '''
     x1: (B, L, d)
     x2: (B, L, d)
@@ -425,9 +425,82 @@ def InfoNCE(x1: Tensor, x2: Tensor):
     x1, x2 = x1.flatten(1, -1), x2.flatten(1, -1)
     N, D = x1.shape
     l2 = x1.square().mean(dim=-1, keepdim=True) + x2.square().mean(dim=-1) - 2 * ((1/D) * x1) @ x2.T
-    sim = -F.layer_norm(l2, (N, ))
+    if ln:
+        sim = -F.layer_norm(l2, (N, ))
+    else:
+        sim = -l2
     loss = F.cross_entropy(sim, torch.arange(N, device=x1.device))
     return loss
+
+@torch.compile
+def jacloss(x: Tensor, x1: Tensor, alpha: Tensor, dot_alpha: Tensor, beta: Tensor, dot_beta: Tensor, prob_offset: float=0.5):
+    '''
+    x (B, L, d)
+    x1 (B, L, d)
+    alpha (B, 1, 1)
+    '''
+    x = x.flatten(1, -1) #(B, d)
+    x1 = x1.flatten(1, -1) #(B, d)
+    alpha = alpha.flatten(1, -1) #(B, 1)
+    dot_alpha = dot_alpha.flatten(1, -1) #(B, 1)
+    beta = beta.flatten(1, -1) #(B, 1)
+    dot_beta = dot_beta.flatten(1, -1) #(B, 1)
+     
+    x_1_1 = x1.roll(shifts=[1], dims=[0])
+    x_1_2 = x1.roll(shifts=[2], dims=[0])
+    
+    u_t_1 = dot_alpha * x_1_1 + (dot_beta/beta) * (x - alpha*x_1_1)#(B, d)
+    u_t_2 = dot_alpha * x_1_2 + (dot_beta/beta) * (x - alpha*x_1_2)#(B, d)
+                
+    A_t = 1/(beta**2*dot_alpha/alpha - dot_beta/beta) # (B, 1)
+    C_t = (dot_beta/beta) # (B, 1)
+    
+    estim =  0.5 * u_t_1.unsqueeze(-1) * u_t_1.unsqueeze(-2)
+    estim += 0.5 * u_t_2.unsqueeze(-1) * u_t_2.unsqueeze(-2)
+    estim -= 0.5 * u_t_1.unsqueeze(-1) * u_t_2.unsqueeze(-2)
+    estim -= 0.5 * u_t_2.unsqueeze(-1) * u_t_1.unsqueeze(-2) # (B, d, d)
+    estim = A_t.unsqueeze(-1) * estim # (B, d, d)
+    estim = estim + C_t.unsqueeze(-1) * torch.eye(x_1_1.shape[1], dtype=x_1_1.dtype, device=x_1_1.device)# (B, d, d)
+
+
+
+    p_t_1 = torch.exp(prob_offset-0.5 * torch.square((x-alpha*x_1_1)/beta).mean(dim=1)) #(B,)
+    p_t_2 = torch.exp(prob_offset-0.5 * torch.square((x-alpha*x_1_2)/beta).mean(dim=1)) #(B,)
+    estim = estim * (p_t_1 * p_t_2).reshape(-1, 1, 1) # (B, d, d)
+    return estim.square().mean(dim=(1, 2))
+
+
+@torch.compile
+def divloss(x: Tensor, x1: Tensor, alpha: Tensor, dot_alpha: Tensor, beta: Tensor, dot_beta: Tensor):
+    '''
+    x (B, L, d)
+    x1 (B, L, d)
+    alpha (B, 1, 1)
+    '''
+    x = x.flatten(1, -1) #(B, d)
+    x1 = x1.flatten(1, -1) #(B, d)
+    alpha = alpha.flatten(1, -1) #(B, 1)
+    dot_alpha = dot_alpha.flatten(1, -1) #(B, 1)
+    beta = beta.flatten(1, -1) #(B, 1)
+    dot_beta = dot_beta.flatten(1, -1) #(B, 1)
+     
+    x_1_1 = x1.roll(shifts=[1], dims=[0])
+    x_1_2 = x1.roll(shifts=[2], dims=[0])
+    
+    u_t_1 = dot_alpha * x_1_1 + (dot_beta/beta) * (x - alpha*x_1_1)#(B, d)
+    u_t_2 = dot_alpha * x_1_2 + (dot_beta/beta) * (x - alpha*x_1_2)#(B, d)
+                
+    A_t = 1/(beta**2*dot_alpha/alpha - dot_beta/beta) # (B, 1)
+    C_t = (dot_beta/beta) # (B, 1)
+    
+    estim =  0.5 * u_t_1.square() + 0.5 * u_t_2.square() - u_t_1 * u_t_2 # (B, d)
+    estim = A_t * estim # (B, d)
+    estim = estim + C_t # (B, d)
+
+    p_t_1 = torch.exp(-0.5 * torch.square((x-alpha*x_1_1)/beta))  # (B, d)
+    p_t_2 = torch.exp(-0.5 * torch.square((x-alpha*x_1_2)/beta))
+    estim = estim * p_t_1 * p_t_2 # (B, d)
+    return estim.square().mean(dim=(1))
 
 def train_one_epoch_tokenizer_contrast(
     args: argparse.Namespace,
@@ -443,7 +516,7 @@ def train_one_epoch_tokenizer_contrast(
     discriminator_loss_scaler: misc.NativeScalerWithGradNormCount,
     #cons_type: Literal["x0x1", "x0x2", "x1x2"],# x0 for noised emb, x1 for no noise emb, x2 for auged no noise emb
 ):
-    cons_type: Literal["x0x1", "x0x2", "x1x2", "no"] = args.cons_type
+    cons_type: Literal["x0x1", "x0x2", "x1x2", "no", "div"] = args.cons_type
     model.train(True)
     metric_file = os.path.join(args.log_dir, "training_metrics.json")
     metric_logger = MetricLogger(delimiter="  ", output_file=metric_file, prefetch=True)
@@ -479,23 +552,45 @@ def train_one_epoch_tokenizer_contrast(
             reconstructions = reconstructions * 0.5 + 0.5
             ae_loss, loss_dict = loss_fn(targets, reconstructions, posteriors, epoch, "generator")
 
-            x1 = posteriors.sample()
-            x2 = aug_posteriors.sample()
-            xmean = x1.mean(dim=[0, 1])
-            xstd = x1.std(dim=[0]).mean(dim=0)
-            x1, x2 = (x1-xmean)/(xstd+1e-6), (x2-xmean)/(xstd+1e-6) 
+            x1: torch.Tensor = posteriors.sample()
+            x2: torch.Tensor = aug_posteriors.sample()
+            
+            if not args.use_znorm:
+                xmean = x1.mean(dim=[0, 1])
+                xstd = x1.std(dim=[0]).mean(dim=0)
+                x1, x2 = (x1-xmean)/(xstd+1e-6), (x2-xmean)/(xstd+1e-6) 
+            
             t = torch.rand((x1.shape[0], 1, 1), device=x1.device, dtype=x1.dtype)
-            # cosine path
-            x0 = torch.cos(0.5*torch.pi * t) * torch.randn_like(x1) + torch.sin(0.5*torch.pi * t) * x1
-
-            if cons_type == "x0x1":
-                loss_dict["contrast_loss"] = InfoNCE(x0, x1)
-            elif cons_type == "x0x2":
-                loss_dict["contrast_loss"] = InfoNCE(x0, x2)
-            elif cons_type == "x1x2":
-                loss_dict["contrast_loss"] = InfoNCE(x1, x2)
+            if cons_type == "div":
+                t = 0.02 + 0.96* t # [0.04, 0.96] to avoid unstablility
+            if True:
+                # cosine path
+                beta_t = torch.cos(0.5*torch.pi * t)
+                dot_beta = -0.5*torch.pi*torch.sin(0.5*torch.pi * t)
+                alpha_t = torch.sin(0.5*torch.pi * t)
+                dot_alpha = 0.5*torch.pi * torch.cos(0.5*torch.pi * t)
             else:
-                loss_dict["contrast_loss"] = 0. * InfoNCE(x0, x1)
+                beta_t = 1 - t
+                dot_beta = -1
+                alpha_t = t
+                dot_alpha = 1
+            x0 = beta_t * torch.randn_like(x1) + alpha_t * x1
+
+            
+            if cons_type == "x0x1":
+                loss_dict["contrast_loss"] = InfoNCE(x0, x1, not args.no_ln_contrast)
+            elif cons_type == "x0x2":
+                loss_dict["contrast_loss"] = InfoNCE(x0, x2, not args.no_ln_contrast)
+            elif cons_type == "x1x2":
+                loss_dict["contrast_loss"] = InfoNCE(x1, x2, not args.no_ln_contrast)
+            elif cons_type == "div":
+                loss_dict["contrast_loss"] = divloss(x0, x1, alpha_t, dot_alpha, beta_t, dot_beta).mean(dim=0)
+            elif cons_type == "jac":
+                loss_dict["contrast_loss"] = jacloss(x0, x1, alpha_t, dot_alpha, beta_t, dot_beta).mean(dim=0)
+            elif cons_type == "no":
+                loss_dict["contrast_loss"] = 0. * InfoNCE(x0, x1, not args.no_ln_contrast)
+            else:
+                raise NotImplementedError
 
             # Process loss dictionary
             autoencoder_logs = {}
@@ -505,7 +600,7 @@ def train_one_epoch_tokenizer_contrast(
                 else:
                     autoencoder_logs[k] = dist.all_reduce_mean(v)
 
-            loss = ae_loss + loss_dict["contrast_loss"]
+            loss = ae_loss + args.contrast_weight * loss_dict["contrast_loss"]
             loss_dict.update(autoencoder_logs)
 
         # backward pass for generator

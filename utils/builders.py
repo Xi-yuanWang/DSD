@@ -233,6 +233,7 @@ def create_generation_model(args):
                 patch_size=args.tokenizer_patch_size,
                 token_channels=args.token_channels,
                 mask_ratio=0.0,
+                use_znorm=args.use_znorm
             )
         else:
             raise ValueError(f"Unsupported tokenizer {args.tokenizer}")
@@ -366,6 +367,7 @@ def create_reconstruction_model(args):
             token_channels=args.token_channels,
             mask_ratio=args.mask_ratio,
             gamma=args.gamma,
+            use_znorm=args.use_znorm
         )
     else:
         raise ValueError(f"Unsupported model {args.model}")
@@ -429,6 +431,7 @@ def create_loss_module(args):
         perceptual_loss=getattr(args, "perceptual_loss", "lpips-convnext_s-1.0-0.1"),
         perceptual_weight=getattr(args, "perceptual_weight", 1.1),
         kl_weight=args.kl_loss_weight,
+        logvar_init=getattr(args, "logvar_init", 0.0)
     )
     loss_module.cuda()
     logger.info("====Loss Module=====")

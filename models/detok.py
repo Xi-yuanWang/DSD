@@ -132,8 +132,10 @@ class Encoder(nn.Module):
         model_size: str = "base",
         token_channels: int = 16,
         mask_ratio: float = 0.75,
+        use_tail_norm: bool=False
     ) -> None:
         super().__init__()
+        self.tail_norm = nn.RMSNorm(token_channels, elementwise_affine=False) if use_tail_norm else nn.Identity()
         self.img_size = img_size
         self.patch_size = patch_size
         self.grid_size = self.img_size // self.patch_size
@@ -226,7 +228,10 @@ class Encoder(nn.Module):
             x = block(x, rope)
         x = self.ln_post(x)
 
-        tokens = self.latent_head(x)
+        tokens: Tensor = self.latent_head(x)
+
+        mean, logvar = tokens.chunk(2, -1)
+        tokens = torch.concat((self.tail_norm(mean), logvar), dim=-1)
 
         return tokens, ids_restore
 
@@ -240,8 +245,11 @@ class Decoder(nn.Module):
         patch_size: int = 16,
         model_size: str = "base",
         token_channels: int = 16,
+        use_head_norm: bool=False
     ) -> None:
         super().__init__()
+        
+        self.head_norm = nn.RMSNorm(token_channels, elementwise_affine=False) if use_head_norm else nn.Identity()
         self.img_size = img_size
         self.patch_size = patch_size
         self.grid_size = self.img_size // self.patch_size
@@ -284,6 +292,7 @@ class Decoder(nn.Module):
 
     def forward(self, z_latents: Tensor, ids_restore: Tensor | None = None) -> Tensor:
         """forward pass through decoder."""
+        z_latents = self.head_norm(z_latents)
         z = self.decoder_embed(z_latents)
         bsz, seq_len, _ = z.shape
 
@@ -334,6 +343,7 @@ class DeTok(nn.Module):
         mean=0.0,
         std=1.0,
         scale_factor: float = 1.0,
+        use_znorm: bool=False
     ) -> None:
         super().__init__()
 
@@ -344,12 +354,14 @@ class DeTok(nn.Module):
             model_size=vit_enc_model_size,
             token_channels=token_channels,
             mask_ratio=mask_ratio,
+            use_tail_norm=use_znorm
         )
         self.decoder = Decoder(
             img_size=img_size,
             patch_size=patch_size,
             model_size=vit_dec_model_size,
             token_channels=token_channels,
+            use_head_norm=use_znorm
         )
 
         # model configuration
@@ -390,16 +402,22 @@ class DeTok(nn.Module):
         elif isinstance(module, nn.Embedding):
             module.weight.data = nn.init.trunc_normal_(module.weight.data, mean=0.0, std=0.02)
         elif isinstance(module, nn.LayerNorm):
-            module.bias.data.zero_()
-            module.weight.data.fill_(1.0)
+            if module.elementwise_affine:
+                module.bias.data.zero_()
+                module.weight.data.fill_(1.0)
 
-    def freeze_everything_but_decoder(self) -> None:
+    def freeze_everything_but_decoder(self, no_freeze_enc_head: bool=False) -> None:
         """freeze all parameters except the decoder, used for decoder fine-tuning"""
         for param in self.parameters():
             param.requires_grad = False
 
         for param in self.decoder.parameters():
             param.requires_grad = True
+        
+        if no_freeze_enc_head:
+            print("keep latent head!!!")
+            for param in self.encoder.latent_head.parameters():
+                param.requires_grad = True
 
         params_M = sum(p.numel() for p in self.parameters() if p.requires_grad) / 1e6
         logger.info(f"[DeTok] trainable params: {params_M:.2f}M (after freezing all but decoder)")

@@ -70,6 +70,7 @@ def get_args_parser():
 
     # model parameters
     parser.add_argument("--model", default="detok_BB", type=str)
+    parser.add_argument("--use_znorm", action="store_true")
     parser.add_argument("--token_channels", default=16, type=int)
     parser.add_argument("--img_size", default=256, type=int)
     parser.add_argument("--patch_size", default=16, type=int)

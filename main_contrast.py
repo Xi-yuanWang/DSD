@@ -45,7 +45,7 @@ def main(args: argparse.Namespace) -> int:
     # initialize models and optimizers
     model, ema_model = create_reconstruction_model(args)
     if args.train_decoder_only and hasattr(model, "freeze_everything_but_decoder"):
-        model.freeze_everything_but_decoder()
+        model.freeze_everything_but_decoder(no_freeze_enc_head=args.no_freeze_enc_head)
 
     optimizer, loss_scaler = create_optimizer_and_scaler(args, model)
     loss_fn = create_loss_module(args)
@@ -138,7 +138,7 @@ def main(args: argparse.Namespace) -> int:
 def get_args_parser():
     parser = argparse.ArgumentParser("Reconstruction model training", add_help=False)
 
-    parser.add_argument("--cons_type", choices=["x0x1", "x0x2", "x1x2", "no"], default="x1x2")
+    parser.add_argument("--cons_type", type=str, default="x1x2")
 
     # basic training parameters
     parser.add_argument("--start_epoch", default=0, type=int)
@@ -147,6 +147,7 @@ def get_args_parser():
 
     # model parameters
     parser.add_argument("--model", default="detok_BB", type=str)
+    parser.add_argument("--use_znorm", action="store_true")
     parser.add_argument("--token_channels", default=16, type=int)
     parser.add_argument("--img_size", default=256, type=int)
     parser.add_argument("--patch_size", default=16, type=int)
@@ -157,11 +158,15 @@ def get_args_parser():
 
     parser.add_argument("--no_load_ckpt", action="store_true")
     parser.add_argument("--train_decoder_only", action="store_true")
+    parser.add_argument("--no_freeze_enc_head", action="store_true")
+    parser.add_argument("--no_ln_contrast", action="store_true")
     parser.add_argument("--vis_only", action="store_true")
 
     # loss parameters
     parser.add_argument("--perceptual_loss", type=str, default="lpips-convnext_s-1.0-0.1")
     parser.add_argument("--perceptual_weight", default=1.0, type=float)
+    parser.add_argument("--contrast_weight", default=1.0, type=float)
+    parser.add_argument("--logvar_init", default=0.0, type=float)
     parser.add_argument("--discriminator_start_epoch", default=20, type=int)
     parser.add_argument("--discriminator_weight", default=0.5, type=float)
     parser.add_argument("--kl_loss_weight", default=1e-6, type=float)
