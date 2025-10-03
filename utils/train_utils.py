@@ -20,6 +20,10 @@ from PIL import Image, ImageFile
 from torch.distributed import ReduceOp
 from tqdm import tqdm, trange
 
+import torch
+import torch.nn as nn
+from torch.nn import functional as F
+
 import utils.distributed as dist
 import utils.misc as misc
 from utils.logger import MetricLogger, SmoothedValue, setup_logging, setup_wandb, WandbLogger
@@ -432,6 +436,133 @@ def InfoNCE(x1: Tensor, x2: Tensor, ln: bool):
     loss = F.cross_entropy(sim, torch.arange(N, device=x1.device))
     return loss
 
+
+def diffjac(x, x_1_1, x_1_2, alpha, dot_alpha, beta, dot_beta, prob_offset: float=0.5):
+    u_t_1 = dot_alpha * x_1_1 + (dot_beta/beta) * (x - alpha*x_1_1)#(B, d)
+    u_t_2 = dot_alpha * x_1_2 + (dot_beta/beta) * (x - alpha*x_1_2)#(B, d)
+                
+    A_t = 1/(beta**2*dot_alpha/alpha - dot_beta/beta) # (B, 1)
+    C_t = (dot_beta/beta) # (B, 1)
+
+    estim =  0.5 * u_t_1.unsqueeze(-1) * u_t_1.unsqueeze(-2)
+    estim += 0.5 * u_t_2.unsqueeze(-1) * u_t_2.unsqueeze(-2)
+    estim -= 0.5 * u_t_1.unsqueeze(-1) * u_t_2.unsqueeze(-2)
+    estim -= 0.5 * u_t_2.unsqueeze(-1) * u_t_1.unsqueeze(-2) # (B, d, d)
+    estim = A_t.unsqueeze(-1) * estim # (B, d, d)
+    estim = estim + C_t.unsqueeze(-1) * torch.eye(x_1_1.shape[1], dtype=x_1_1.dtype, device=x_1_1.device)# (B, d, d)
+
+    p_t_1 = torch.exp(prob_offset-0.5 * torch.square((x-alpha*x_1_1)/beta).mean(dim=1)) #(B,)
+    p_t_2 = torch.exp(prob_offset-0.5 * torch.square((x-alpha*x_1_2)/beta).mean(dim=1)) #(B,)
+    estim = estim * (p_t_1 * p_t_2).reshape(-1, 1, 1) # (B, d, d)
+    return estim
+
+
+def diffcov(x, x_1_1, x_1_2, alpha, dot_alpha, beta, dot_beta, prob_offset: float=0.5, prob_coeff: float=1.):
+    u_t_1 = dot_alpha * x_1_1 + (dot_beta/beta) * (x - alpha*x_1_1)#(B, d)
+    u_t_2 = dot_alpha * x_1_2 + (dot_beta/beta) * (x - alpha*x_1_2)#(B, d)
+    estim =  0.5 * u_t_1.unsqueeze(-1) * u_t_1.unsqueeze(-2)
+    estim += 0.5 * u_t_2.unsqueeze(-1) * u_t_2.unsqueeze(-2)
+    estim -= 0.5 * u_t_1.unsqueeze(-1) * u_t_2.unsqueeze(-2)
+    estim -= 0.5 * u_t_2.unsqueeze(-1) * u_t_1.unsqueeze(-2) # (B, d, d)
+    p_t_1 = torch.exp(prob_offset-0.5 * prob_coeff * torch.square((x-alpha*x_1_1)/beta).mean(dim=1)) #(B,)
+    p_t_2 = torch.exp(prob_offset-0.5 * prob_coeff * torch.square((x-alpha*x_1_2)/beta).mean(dim=1)) #(B,)
+    estim = estim * (p_t_1 * p_t_2).reshape(-1, 1, 1) # (B, d, d)
+    return estim
+
+
+
+@torch.compile
+def byolloss(x1: Tensor, unbiased=True):
+    '''
+    x1 (B, L, d)
+    '''
+    x1 = x1.flatten(1, -1) # (B, d)
+    if unbiased:
+        x1, x2 = x1.chunk(2, 0) # (B', d), (B', d)
+        x1mean, x2mean = x1.mean(dim=0), x2.mean(dim=0)
+        # x1var, x2var = x1.square().mean(dim=0), x2.square().mean(dim=0)
+        x1 = x1/(1e-5 + x1.shape[0] ** 0.5)
+        x2 = x2/(1e-5 + x2.shape[0] ** 0.5)
+        cov1 = x1.T @ x1 # (d, d)
+        cov2 = x2.T @ x2 # (d, d)
+        
+        varloss = (torch.diag(cov1) - 1) * (torch.diag(cov2) - 1)
+        corloss = cov1 * cov2
+        torch.diagonal(corloss, 0, -1, -2)[:] = 0
+        return varloss.mean(), corloss.mean(), (x1mean * x2mean).mean()
+    else:
+        xmean = x1.mean(dim=0)
+        xvar = x1.square().mean(dim=0)
+        x1 = x1 / (x1.shape[0]**0.5)
+        xcov = x1.T @ x1
+        torch.diagonal(xcov, 0, -1, -2)[:] = 0
+    return (xvar-1).square().mean(), xcov.square().mean(), xmean.square().mean()
+    
+
+@torch.compile
+def probloss(x1: Tensor, alpha: Tensor):
+    '''
+    x1 (B, L, d)
+    '''
+    x1 = x1.flatten(1, -1).float() # (B, d)
+    D = x1.shape[1]
+    alpha = alpha.reshape(-1).float() # (B)
+    dist = torch.cdist(x1, x1) # (B, B)
+    gaussianlogit = - (alpha/2).reshape(-1, 1) * (alpha/2).reshape(1, -1) * dist.square()
+    return torch.mean(torch.exp(gaussianlogit))
+
+@torch.compile
+def probloss(x1: Tensor, alpha: Tensor):
+    '''
+    x1 (B, L, d)
+    '''
+    x1 = x1.flatten(1, -1).float() # (B, d)
+    D = x1.shape[1]
+    alpha = alpha.reshape(-1).float() # (B)
+    dist = torch.cdist(x1, x1) # (B, B)
+    gaussianlogit = - (alpha/2).reshape(-1, 1) * (alpha/2).reshape(1, -1) * dist.square()
+    return torch.mean(torch.exp(gaussianlogit))
+
+
+@torch.compile
+def prob_int_loss(x1: Tensor, upperalpha: float=0.01):
+    '''
+    x1 (B, L, d)
+    '''
+    x1 = x1.flatten(1, -1).float() # (B, d)
+    x1 = x1 * (1/64)
+    upperalpha = upperalpha * 64
+    dist = torch.cdist(x1, x1, p=2) # (B, B)
+    B = dist.shape[0]
+    dist = dist.flatten()[1:].reshape(B-1, B+1)[:,:-1].flatten() # get non-diag elements
+    return torch.mean(torch.erf(upperalpha/2 * dist)/(dist+1e-4))
+
+@torch.compile
+def covloss(x: Tensor, x1: Tensor, alpha: Tensor, dot_alpha: Tensor, beta: Tensor, dot_beta: Tensor, prob_offset: float=0.5):
+    '''
+    x (B, L, d)
+    x1 (B, L, d)
+    alpha (B, 1, 1)
+    '''
+    x = x.flatten(1, -1) #(B, d)
+    x1 = x1.flatten(1, -1) #(B, d)
+    alpha = alpha.flatten(1, -1) #(B, 1)
+    dot_alpha = dot_alpha.flatten(1, -1) #(B, 1)
+    beta = beta.flatten(1, -1) #(B, 1)
+    dot_beta = dot_beta.flatten(1, -1) #(B, 1)
+    cov1 = diffcov(x, x1.roll(shifts=[1], dims=[0]), x1.roll(shifts=[2], dims=[0]), alpha, dot_alpha, beta, dot_beta, prob_offset)
+    cov2 = diffcov(x, x1.roll(shifts=[3], dims=[0]), x1.roll(shifts=[4], dims=[0]), alpha, dot_alpha, beta, dot_beta, prob_offset)
+
+    uvar = torch.diagonal(cov1, dim1=-1, dim2=-2) * torch.diagonal(cov2, dim1=-1, dim2=-2)
+
+    
+    covsq: torch.Tensor = cov1 * cov2    
+    corsq = covsq.clone()
+    torch.diagonal(corsq, dim1=-1, dim2=-2)[:] = 0
+    
+    return uvar.mean(), corsq.mean()
+
+
 @torch.compile
 def jacloss(x: Tensor, x1: Tensor, alpha: Tensor, dot_alpha: Tensor, beta: Tensor, dot_beta: Tensor, prob_offset: float=0.5):
     '''
@@ -445,29 +576,29 @@ def jacloss(x: Tensor, x1: Tensor, alpha: Tensor, dot_alpha: Tensor, beta: Tenso
     dot_alpha = dot_alpha.flatten(1, -1) #(B, 1)
     beta = beta.flatten(1, -1) #(B, 1)
     dot_beta = dot_beta.flatten(1, -1) #(B, 1)
-     
-    x_1_1 = x1.roll(shifts=[1], dims=[0])
-    x_1_2 = x1.roll(shifts=[2], dims=[0])
-    
-    u_t_1 = dot_alpha * x_1_1 + (dot_beta/beta) * (x - alpha*x_1_1)#(B, d)
-    u_t_2 = dot_alpha * x_1_2 + (dot_beta/beta) * (x - alpha*x_1_2)#(B, d)
-                
-    A_t = 1/(beta**2*dot_alpha/alpha - dot_beta/beta) # (B, 1)
-    C_t = (dot_beta/beta) # (B, 1)
-    
-    estim =  0.5 * u_t_1.unsqueeze(-1) * u_t_1.unsqueeze(-2)
-    estim += 0.5 * u_t_2.unsqueeze(-1) * u_t_2.unsqueeze(-2)
-    estim -= 0.5 * u_t_1.unsqueeze(-1) * u_t_2.unsqueeze(-2)
-    estim -= 0.5 * u_t_2.unsqueeze(-1) * u_t_1.unsqueeze(-2) # (B, d, d)
-    estim = A_t.unsqueeze(-1) * estim # (B, d, d)
-    estim = estim + C_t.unsqueeze(-1) * torch.eye(x_1_1.shape[1], dtype=x_1_1.dtype, device=x_1_1.device)# (B, d, d)
+    j1 = 10 * diffjac(x, x1.roll(shifts=[1], dims=[0]), x1.roll(shifts=[2], dims=[0]), alpha, dot_alpha, beta, dot_beta, prob_offset)
+    j2 = 10 * diffjac(x, x1.roll(shifts=[3], dims=[0]), x1.roll(shifts=[4], dims=[0]), alpha, dot_alpha, beta, dot_beta, prob_offset)
+    return (j1 * j2).mean(dim=(1, 2))
 
-
-
-    p_t_1 = torch.exp(prob_offset-0.5 * torch.square((x-alpha*x_1_1)/beta).mean(dim=1)) #(B,)
-    p_t_2 = torch.exp(prob_offset-0.5 * torch.square((x-alpha*x_1_2)/beta).mean(dim=1)) #(B,)
-    estim = estim * (p_t_1 * p_t_2).reshape(-1, 1, 1) # (B, d, d)
-    return estim.square().mean(dim=(1, 2))
+@torch.compile
+def lyaloss(x: Tensor, x1: Tensor, alpha: Tensor, dot_alpha: Tensor, beta: Tensor, dot_beta: Tensor, prob_offset: float=0.5):
+    '''
+    x (B, L, d)
+    x1 (B, L, d)
+    alpha (B, 1, 1)
+    '''
+    x = x.flatten(1, -1) #(B, d)
+    x1 = x1.flatten(1, -1) #(B, d)
+    alpha = alpha.flatten(1, -1) #(B, 1)
+    dot_alpha = dot_alpha.flatten(1, -1) #(B, 1)
+    beta = beta.flatten(1, -1) #(B, 1)
+    dot_beta = dot_beta.flatten(1, -1) #(B, 1)
+    j1 = diffjac(x, x1.roll(shifts=[1], dims=[0]), x1.roll(shifts=[2], dims=[0]), alpha, dot_alpha, beta, dot_beta, prob_offset)
+    j2 = diffjac(x, x1.roll(shifts=[3], dims=[0]), x1.roll(shifts=[4], dims=[0]), alpha, dot_alpha, beta, dot_beta, prob_offset)
+    jsq = 10 * (j1 * j2)
+    torch.diagonal(jsq, dim1=1, dim2=2)[:] = 0
+    trloss = torch.diagonal(j1, dim1=1, dim2=2).mean() + torch.diagonal(j2, dim1=1, dim2=2).mean()
+    return jsq.mean(dim=(1, 2)), 0.5 * trloss
 
 
 @torch.compile
@@ -502,6 +633,431 @@ def divloss(x: Tensor, x1: Tensor, alpha: Tensor, dot_alpha: Tensor, beta: Tenso
     estim = estim * p_t_1 * p_t_2 # (B, d)
     return estim.square().mean(dim=(1))
 
+class DistributedSimCov:
+    def __init__(self, gather_grad=True):
+        super().__init__()
+        self.gather_grad = gather_grad
+        self.world_size = torch.distributed.get_world_size()
+        self.rank = torch.distributed.get_rank()
+        #assert (torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1)
+        
+    @torch.compile
+    def forward(self, z: torch.Tensor, alpha_t: torch.Tensor, max_alpha: float=0.5, except_self: bool=False, norm_coeff: float=0.1):
+        """
+        Compute contrastive loss across all GPUs
+        Args:
+        """
+        norm_coeff = norm_coeff / max_alpha
+
+        z = z.flatten(1, -1) * (1/2)
+        z = z.float()
+        alpha_t = alpha_t.reshape(-1, 1).float()
+        z_all, startlen, endlen = self._gather_embeddings(z)
+        # Compute similarity matrices
+        
+        nz = norm_coeff * max_alpha * z
+        nz_all = norm_coeff * max_alpha * z_all 
+        distsq = nz.square().sum(dim=-1).unsqueeze(-1) + nz_all.square().sum(dim=-1) -  2 * nz @ nz_all.T
+        distsq = ((1/norm_coeff)**2) * distsq 
+        
+        logits = - (alpha_t.square() * distsq)
+        if except_self:
+            torch.diagonal(logits[:, startlen:endlen])[:] = torch.finfo(logits.dtype).min
+        prob = torch.softmax(logits, dim=-1)
+
+        sqmean = prob @ z_all.square()
+        mean = prob @ z_all
+        diff = sqmean - mean.square()
+        return (2 ** 2) * diff.mean()
+    
+    def _gather_embeddings(self, embeddings):
+        """Gather embeddings from all GPUs"""
+        if self.world_size == 1:
+            return embeddings
+            
+        # Gather all embeddings
+        embeddings_list = [torch.zeros_like(embeddings) for _ in range(self.world_size)]
+        torch.distributed.all_gather(embeddings_list, embeddings)
+        
+        # Remove gradients if not needed
+        if not self.gather_grad:
+            embeddings_list = [emb.detach() for emb in embeddings_list]
+
+        lens = [emb.shape[0] for emb in embeddings_list]
+        startlen = sum(lens[:self.rank])
+        endlen = sum(lens[:self.rank+1])
+
+        return torch.cat(embeddings_list, dim=0), startlen, endlen
+    
+
+class DistributedMocoCov:
+    def __init__(self, device, batch_size, num_buffer, dim):
+        super().__init__()
+        self.world_size = torch.distributed.get_world_size()
+        self.rank = torch.distributed.get_rank()
+        self.total_batch_size = self.world_size * batch_size
+        self.buffer_size = self.total_batch_size * num_buffer
+        self.queue = torch.zeros(self.buffer_size, dim, device=device, dtype=torch.float)
+        self.queue_ptr = 0
+
+    @torch.no_grad()
+    def _dequeue_and_enqueue(self, keys):
+        """将 keys 入队，最老的出队"""
+        batch_size = keys.shape[0]
+        assert batch_size == self.total_batch_size
+        self.queue[self.queue_ptr:self.queue_ptr + batch_size] = keys.detach()
+        self.queue_ptr = (self.queue_ptr + batch_size) % self.buffer_size
+
+    @torch.compile
+    def forward(self, z: torch.Tensor, alpha_t: torch.Tensor, max_alpha: float=0.5, except_self: bool=False, norm_coeff: float=0.1, z_j: torch.Tensor=None):
+        """
+        Compute contrastive loss across all GPUs
+        Args:
+        """
+        norm_coeff = norm_coeff / max_alpha
+        alpha_t = alpha_t.reshape(-1, 1).float()
+
+        z = z.flatten(1, -1) * (1/2)
+        z = z.float()
+        if z_j is None:
+            z_all, startlen, endlen = self._gather_embeddings(z)
+        else:
+            z_j = z_j.flatten(1, -1) * (1/2)
+            z_j = z_j.float()
+            z_all, startlen, endlen = self._gather_embeddings(z_j)
+        z_neg = torch.concat((z_all, self.queue), dim=0)
+        # Compute similarity matrices
+        
+        nz = norm_coeff * max_alpha * z
+        nz_neg = norm_coeff * max_alpha * z_neg 
+        distsq = nz.square().sum(dim=-1).unsqueeze(-1) + nz_neg.square().sum(dim=-1) -  2 * nz @ nz_neg.T
+        distsq = ((1/norm_coeff)**2) * distsq 
+        
+        logits = - (alpha_t.square() * distsq)
+        if except_self:
+            torch.diagonal(logits[:, startlen:endlen])[:] = torch.finfo(logits.dtype).min
+        prob = torch.softmax(logits, dim=-1)
+
+        sqmean = prob @ z_neg.square()
+        mean = prob @ z_neg
+        diff = sqmean - mean.square()
+
+        self._dequeue_and_enqueue(z_all)
+
+        return (2 ** 2) * diff.mean()
+    
+    @torch.no_grad()
+    def _gather_embeddings(self, embeddings):
+        """Gather embeddings from all GPUs"""
+        if self.world_size == 1:
+            return embeddings.detach(), 0, embeddings.shape[0]
+            
+        # Gather all embeddings
+        embeddings_list = [torch.zeros_like(embeddings) for _ in range(self.world_size)]
+        torch.distributed.all_gather(embeddings_list, embeddings.detach())
+        embeddings_list = [emb.detach() for emb in embeddings_list]
+        lens = [emb.shape[0] for emb in embeddings_list]
+        startlen = sum(lens[:self.rank])
+        endlen = sum(lens[:self.rank+1])
+
+        return torch.cat(embeddings_list, dim=0), startlen, endlen
+
+
+class DistributedAccumulateCov:
+    def __init__(self, device, batch_size, num_buffer, dim):
+        super().__init__()
+        self.world_size = torch.distributed.get_world_size()
+        self.rank = torch.distributed.get_rank()
+        self.total_batch_size = self.world_size * batch_size
+        self.buffer_size = self.total_batch_size * num_buffer
+        self.queue = torch.zeros(self.buffer_size, dim, device=device, dtype=torch.float)
+        self.queue_ptr = 0
+
+    @torch.no_grad()
+    def _dequeue_and_enqueue(self, keys):
+        """将 keys 入队，最老的出队"""
+        batch_size = keys.shape[0]
+        assert batch_size == self.total_batch_size
+        self.queue[self.queue_ptr:self.queue_ptr + batch_size] = keys.detach()
+        self.queue_ptr = (self.queue_ptr + batch_size) % self.buffer_size
+
+    @torch.compile
+    def forward(self, z: torch.Tensor, alpha_t: torch.Tensor, d_t: torch.Tensor, max_alpha: float=1.0, except_self: bool=False, norm_coeff: float=0.1, z_j: torch.Tensor=None):
+        """
+        Compute contrastive loss across all GPUs
+        Args:
+        """
+        norm_coeff = norm_coeff / max_alpha
+        alpha_t = alpha_t.reshape(-1, 1).float()
+
+        z = z.flatten(1, -1) * (1/2)
+        z = z.float()
+        if z_j is None:
+            z_all, startlen, endlen = self._gather_embeddings(z)
+        else:
+            z_j = z_j.flatten(1, -1) * (1/2)
+            z_j = z_j.float()
+            z_all, startlen, endlen = self._gather_embeddings(z_j)
+
+        z_all_len = z_all.shape[0]
+        z_neg = torch.concat((z_all, self.queue), dim=0)
+        
+        # Compute similarity matrices
+        nz = norm_coeff * max_alpha * z
+        nz_neg = norm_coeff * max_alpha * z_neg
+        distsq = nz.square().sum(dim=-1).unsqueeze(-1) + nz_neg.square().sum(dim=-1) -  2 * nz @ nz_neg.T
+        distsq = ((1/norm_coeff)**2) * distsq 
+        
+        logits = - (alpha_t.square() * distsq)
+        if except_self:
+            torch.diagonal(logits[:, startlen:endlen])[:] = torch.finfo(logits.dtype).min
+        
+        prob = torch.softmax(logits[:, :z_all_len], dim=-1)
+        sqmean = (d_t.square().reshape(-1, 1) * prob) @ z_all.square()
+        mean = (d_t.reshape(-1, 1) * prob) @ z_all
+        diff = sqmean - mean.square() # (B, D)
+        diff = diff.mean(dim=-1) # (B,)
+
+        weight = (z_neg.shape[0]/z_all_len) * torch.exp(torch.logsumexp(logits[:, :z_all_len], dim=-1) - torch.logsumexp(logits, dim=-1)).detach() # (B, )
+        weight.clamp_max_(5)
+
+        diff = diff * weight
+
+        self._dequeue_and_enqueue(z_all)
+        return (2 ** 2) * diff.mean()
+    
+    def _gather_embeddings(self, embeddings):
+        """Gather embeddings from all GPUs"""
+        if self.world_size == 1:
+            return embeddings, 0, embeddings.shape[0]
+        
+        # Gather all embeddings
+        embeddings_list = [torch.zeros_like(embeddings) for _ in range(self.world_size)]
+        torch.distributed.all_gather(embeddings_list, embeddings)
+        embeddings_list = [emb for emb in embeddings_list]
+        lens = [emb.shape[0] for emb in embeddings_list]
+        startlen = sum(lens[:self.rank])
+        endlen = sum(lens[:self.rank+1])
+
+        return torch.cat(embeddings_list, dim=0), startlen, endlen
+
+
+class LabelMoco:
+    def __init__(self, device, batch_size, num_buffer, dim, norm_coeff: float=0.1):
+        super().__init__()
+        self.world_size = torch.distributed.get_world_size()
+        self.rank = torch.distributed.get_rank()
+        self.total_batch_size = self.world_size * batch_size
+        self.buffer_size = self.total_batch_size * num_buffer
+        self.queue = torch.zeros((self.buffer_size, dim), device=device, dtype=torch.float)
+        self.labelqueue = torch.zeros((self.buffer_size, ), device=device, dtype=torch.int) - 1
+        self.queue_ptr = 0
+        self.norm_coeff = norm_coeff
+
+    @torch.no_grad()
+    def _dequeue_and_enqueue(self, keys, labels):
+        """将 keys 入队，最老的出队"""
+        batch_size = keys.shape[0]
+        assert batch_size == self.total_batch_size
+        self.queue[self.queue_ptr:self.queue_ptr + batch_size] = keys.detach()
+        self.labelqueue[self.queue_ptr:self.queue_ptr + batch_size] = labels.detach()
+        self.queue_ptr = (self.queue_ptr + batch_size) % self.buffer_size
+
+    @torch.compile
+    def forward(self, z: torch.Tensor, labels: torch.IntTensor, z_j: torch.Tensor=None, except_self: bool=True):
+        """
+        Compute contrastive loss across all GPUs
+        Args:
+        """
+        z = z.flatten(1, -1) * self.norm_coeff
+        z = z.float()
+        labels = labels.flatten().int()
+        if z_j is None:
+            z_all, label_all, startlen, endlen = self._gather_embeddings(z, labels)
+        else:
+            z_j = z_j.flatten(1, -1) * self.norm_coeff
+            z_j = z_j.float()
+            z_all, label_all, startlen, endlen = self._gather_embeddings(z_j, labels)
+        
+        z_neg = torch.concat((z_all, self.queue), dim=0)
+        label_neg = torch.concat((label_all, self.labelqueue), dim=0)
+
+        distsq = z.square().sum(dim=-1).unsqueeze(-1) + z_neg.square().sum(dim=-1) -  2 * z @ z_neg.T
+        distsq = distsq - distsq.detach().mean(dim=-1, keepdim=True)
+        logits = - distsq
+        
+        pos_mask = labels.reshape(-1, 1) == label_neg
+        
+        if except_self:
+            torch.diagonal(logits[:, startlen:endlen])[:] = torch.finfo(logits.dtype).min
+            torch.diagonal(pos_mask[:, startlen:endlen])[:] = 0
+
+        neg_logits = logits.clone()
+        neg_logits = neg_logits.masked_fill_(pos_mask, torch.finfo(logits.dtype).min)
+        neg_loss = torch.logsumexp(neg_logits, dim=-1)
+        row_weight = pos_mask.float().sum(dim=-1)
+        row_weight = row_weight / row_weight.sum()
+        neg_loss = torch.inner(neg_loss, row_weight)
+        pos_loss = - logits[pos_mask].mean()
+        self._dequeue_and_enqueue(z_all, label_all)
+        return pos_loss, neg_loss
+    
+    @torch.compile
+    def disp_forward(self, z: torch.Tensor, labels: torch.IntTensor, z_j: torch.Tensor=None, except_self: bool=True):
+        """
+        Compute contrastive loss across all GPUs
+        Args:
+        """
+        z = z.flatten(1, -1) * self.norm_coeff
+        z = z.float()
+        labels = labels.flatten().int()
+        if z_j is None:
+            z_all, label_all, startlen, endlen = self._gather_embeddings(z, labels)
+        else:
+            z_j = z_j.flatten(1, -1) * self.norm_coeff
+            z_j = z_j.float()
+            z_all, label_all, startlen, endlen = self._gather_embeddings(z_j, labels)
+        
+        z_neg = torch.concat((z_all, self.queue), dim=0)
+        label_neg = torch.concat((label_all, self.labelqueue), dim=0)
+
+        distsq = z.square().sum(dim=-1).unsqueeze(-1) + z_neg.square().sum(dim=-1) -  2 * z @ z_neg.T
+        logits = - distsq
+        
+        pos_mask = labels.reshape(-1, 1) == label_neg
+        
+        if except_self:
+            torch.diagonal(logits[:, startlen:endlen])[:] = torch.finfo(logits.dtype).min
+            torch.diagonal(pos_mask[:, startlen:endlen])[:] = 0
+
+        pos_loss = - logits[pos_mask].mean()
+        
+        disp_logits = z.square().sum(dim=-1).unsqueeze(-1) + z.square().sum(dim=-1) -  2 * z @ z.T
+        disp_logits = disp_logits.clamp_max_(4*z.shape[1] * (self.norm_coeff**2))
+        disp_logits = - disp_logits
+        torch.diagonal(disp_logits)[:] = torch.finfo(disp_logits.dtype).min
+        disp_logits = disp_logits.masked_fill_(labels==labels.unsqueeze(-1), torch.finfo(disp_logits.dtype).min)
+        disp_loss = torch.logsumexp(disp_logits, dim=-1).mean()
+        self._dequeue_and_enqueue(z_all, label_all)
+        return pos_loss, disp_loss
+    
+    @torch.no_grad()
+    def _gather_embeddings(self, embeddings, labels):
+        """Gather embeddings from all GPUs"""
+        if self.world_size == 1:
+            return embeddings.detach(), labels, 0, embeddings.shape[0]
+            
+        # Gather all embeddings
+        embeddings_list = [torch.zeros_like(embeddings) for _ in range(self.world_size)]
+        torch.distributed.all_gather(embeddings_list, embeddings.detach())
+        embeddings_list = [emb.detach() for emb in embeddings_list]
+        lens = [emb.shape[0] for emb in embeddings_list]
+        startlen = sum(lens[:self.rank])
+        endlen = sum(lens[:self.rank+1])
+
+        labels_list = [torch.zeros_like(labels) for _ in range(self.world_size)]
+        torch.distributed.all_gather(labels_list, labels.detach())
+        labels_list = [emb.detach() for emb in labels_list]
+
+        return torch.cat(embeddings_list, dim=0), torch.concat(labels_list, dim=0), startlen, endlen
+
+
+class LabeledAccCov:
+    def __init__(self, device, batch_size, num_buffer, dim):
+        super().__init__()
+        self.world_size = torch.distributed.get_world_size()
+        self.rank = torch.distributed.get_rank()
+        self.total_batch_size = self.world_size * batch_size
+        self.buffer_size = self.total_batch_size * num_buffer
+        self.queue = torch.zeros(self.buffer_size, dim, device=device, dtype=torch.float)
+        self.labelqueue = torch.zeros((self.buffer_size, ), device=device, dtype=torch.int) - 1
+        self.queue_ptr = 0
+        
+    @torch.no_grad()
+    def _dequeue_and_enqueue(self, keys, labels):
+        """将 keys 入队，最老的出队"""
+        batch_size = keys.shape[0]
+        assert batch_size == self.total_batch_size
+        self.queue[self.queue_ptr:self.queue_ptr + batch_size] = keys.detach()
+        self.labelqueue[self.queue_ptr:self.queue_ptr + batch_size] = labels.detach()
+        self.queue_ptr = (self.queue_ptr + batch_size) % self.buffer_size
+    
+    @torch.compile
+    def forward(self, z: torch.Tensor, labels: torch.Tensor, alpha_t: torch.Tensor, d_t: torch.Tensor, max_alpha: float=1.0, except_self: bool=False, norm_coeff: float=0.1, z_j: torch.Tensor=None):
+        """
+        Compute contrastive loss across all GPUs
+        Args:
+        """
+        norm_coeff = norm_coeff / max_alpha
+        alpha_t = alpha_t.reshape(-1, 1).float()
+
+        labels = labels.flatten().int()
+
+        z = z.flatten(1, -1) * (1/2)
+        z = z.float()
+        if z_j is None:
+            z_all, label_all, startlen, endlen = self._gather_embeddings(z, labels)
+        else:
+            z_j = z_j.flatten(1, -1) * (1/2)
+            z_j = z_j.float()
+            z_all, label_all, startlen, endlen = self._gather_embeddings(z_j, labels)
+
+        z_all_len = z_all.shape[0]
+        z_neg = torch.concat((z_all, self.queue), dim=0)
+        
+        label_neg = torch.concat((label_all, self.labelqueue), dim=0)
+
+        pos_mask = labels.unsqueeze(-1) == label_neg
+
+        # Compute similarity matrices
+        nz = norm_coeff * max_alpha * z
+        nz_neg = norm_coeff * max_alpha * z_neg
+        distsq = nz.square().sum(dim=-1).unsqueeze(-1) + nz_neg.square().sum(dim=-1) -  2 * nz @ nz_neg.T
+        distsq = ((1/norm_coeff)**2) * distsq 
+        
+        logits = - (alpha_t.square() * distsq)
+        if except_self:
+            torch.diagonal(logits[:, startlen:endlen])[:] = torch.finfo(logits.dtype).min
+            torch.diagonal(pos_mask[:, startlen:endlen])[:] = 0
+            logits = logits.masked_fill_(pos_mask.logical_not(), torch.finfo(logits.dtype).min)
+            logits = logits[pos_mask.any(dim=-1)]
+            d_t = d_t[pos_mask.any(dim=-1)]
+        
+        prob = torch.softmax(logits[:, :z_all_len], dim=-1)
+        sqmean = (d_t.square().reshape(-1, 1) * prob) @ z_all.square()
+        mean = (d_t.reshape(-1, 1) * prob) @ z_all
+        diff = sqmean - mean.square() # (B, D)
+        diff = diff.mean(dim=-1) # (B,)
+
+        weight = (z_neg.shape[0]/z_all_len) * torch.exp(torch.logsumexp(logits[:, :z_all_len], dim=-1) - torch.logsumexp(logits, dim=-1)).detach() # (B, )
+        weight.clamp_max_(5)
+
+        diff = diff * weight
+
+        self._dequeue_and_enqueue(z_all, label_all)
+        return (2 ** 2) * diff.mean()
+    
+    def _gather_embeddings(self, embeddings, labels):
+        """Gather embeddings from all GPUs"""
+        if self.world_size == 1:
+            return embeddings, labels, 0, embeddings.shape[0]
+        
+        # Gather all embeddings
+        embeddings_list = [torch.zeros_like(embeddings) for _ in range(self.world_size)]
+        torch.distributed.all_gather(embeddings_list, embeddings)
+        embeddings_list = [emb for emb in embeddings_list]
+        lens = [emb.shape[0] for emb in embeddings_list]
+        startlen = sum(lens[:self.rank])
+        endlen = sum(lens[:self.rank+1])
+
+        labels_list = [torch.zeros_like(labels) for _ in range(self.world_size)]
+        torch.distributed.all_gather(labels_list, labels)
+        labels_list = [emb for emb in labels_list]
+
+        return torch.cat(embeddings_list, dim=0), torch.cat(labels_list, dim=0), startlen, endlen
+
+GLOBAL_TRAIN_STEP = 0
+GLOBAL_MOCOCOV = None
 def train_one_epoch_tokenizer_contrast(
     args: argparse.Namespace,
     model: torch.nn.Module,
@@ -514,9 +1070,13 @@ def train_one_epoch_tokenizer_contrast(
     loss_fn: torch.nn.Module,
     discriminator_optimizer: torch.optim.Optimizer,
     discriminator_loss_scaler: misc.NativeScalerWithGradNormCount,
-    #cons_type: Literal["x0x1", "x0x2", "x1x2"],# x0 for noised emb, x1 for no noise emb, x2 for auged no noise emb
 ):
-    cons_type: Literal["x0x1", "x0x2", "x1x2", "no", "div"] = args.cons_type
+    #torch.autograd.set_detect_anomaly(True)
+    #torch._dynamo.config.disable = True
+    torch.cuda.empty_cache()
+    global GLOBAL_TRAIN_STEP
+    global GLOBAL_MOCOCOV
+    cons_type: str = args.cons_type
     model.train(True)
     metric_file = os.path.join(args.log_dir, "training_metrics.json")
     metric_logger = MetricLogger(delimiter="  ", output_file=metric_file, prefetch=True)
@@ -526,6 +1086,9 @@ def train_one_epoch_tokenizer_contrast(
     header = f"Epoch: [{epoch}]"
     logger.info(f"log dir: {args.log_dir}")
     start_time = time.perf_counter()
+
+    simcov = DistributedSimCov()
+    ema_model.eval()
 
     for step, data_dict in enumerate(metric_logger.log_every(data_loader, args.print_freq, header)):
         # calibrate 1 epoch = 1000 iterations regardless of batch size
@@ -544,26 +1107,28 @@ def train_one_epoch_tokenizer_contrast(
 
         # Forward pass and generator loss
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            results = model(x, x_aug=x_aug)
+            if args.use_aug:
+                results = model(x, x_aug=x_aug)
+            else:
+                if cons_type.startswith("emamococov") or cons_type.startswith("lmoco") or cons_type.startswith("ldisp"):
+                    with torch.no_grad():
+                        z_j = model(x)[1].sample()
+                results = model(x, checkpoint=True)
             reconstructions, posteriors = results
-            posteriors, aug_posteriors = posteriors.chunk()
+            if args.use_aug:
+                posteriors, aug_posteriors = posteriors.chunk()
             # Normalize inputs to [0, 1] range for loss function
             targets = x * 0.5 + 0.5
             reconstructions = reconstructions * 0.5 + 0.5
-            ae_loss, loss_dict = loss_fn(targets, reconstructions, posteriors, epoch, "generator")
+            loss_dict = {}
 
             x1: torch.Tensor = posteriors.sample()
-            x2: torch.Tensor = aug_posteriors.sample()
-            
-            if not args.use_znorm:
-                xmean = x1.mean(dim=[0, 1])
-                xstd = x1.std(dim=[0]).mean(dim=0)
-                x1, x2 = (x1-xmean)/(xstd+1e-6), (x2-xmean)/(xstd+1e-6) 
-            
+            if args.use_aug:
+                x2: torch.Tensor = aug_posteriors.sample()
+                        
             t = torch.rand((x1.shape[0], 1, 1), device=x1.device, dtype=x1.dtype)
-            if cons_type == "div":
-                t = 0.02 + 0.96* t # [0.04, 0.96] to avoid unstablility
-            if True:
+            t = 0.01 + (args.max_alpha - 0.01) * t # [0.01, 0.98] to avoid unstablility
+            if False:
                 # cosine path
                 beta_t = torch.cos(0.5*torch.pi * t)
                 dot_beta = -0.5*torch.pi*torch.sin(0.5*torch.pi * t)
@@ -571,27 +1136,82 @@ def train_one_epoch_tokenizer_contrast(
                 dot_alpha = 0.5*torch.pi * torch.cos(0.5*torch.pi * t)
             else:
                 beta_t = 1 - t
-                dot_beta = -1
+                dot_beta = torch.zeros_like(t)-1
                 alpha_t = t
-                dot_alpha = 1
-            x0 = beta_t * torch.randn_like(x1) + alpha_t * x1
+                dot_alpha = torch.zeros_like(t)+1
 
             
             if cons_type == "x0x1":
+                x0 = beta_t * torch.randn_like(x1) + alpha_t * x1
                 loss_dict["contrast_loss"] = InfoNCE(x0, x1, not args.no_ln_contrast)
             elif cons_type == "x0x2":
+                x0 = beta_t * torch.randn_like(x1) + alpha_t * x1
                 loss_dict["contrast_loss"] = InfoNCE(x0, x2, not args.no_ln_contrast)
             elif cons_type == "x1x2":
+                x0 = beta_t * torch.randn_like(x1) + alpha_t * x1
                 loss_dict["contrast_loss"] = InfoNCE(x1, x2, not args.no_ln_contrast)
             elif cons_type == "div":
+                x0 = beta_t * torch.randn_like(x1) + alpha_t * x1
                 loss_dict["contrast_loss"] = divloss(x0, x1, alpha_t, dot_alpha, beta_t, dot_beta).mean(dim=0)
+            elif cons_type == "prob":
+                loss_dict["contrast_loss"] = prob_int_loss(x1, 0.1).mean()
+            elif cons_type in ["cov", "covbyol", "byol"]:
+                loss_dict["stdloss"], loss_dict["corloss"], loss_dict["meanloss"] = byolloss(x1, unbiased=True)
+                loss_dict["ustdloss"], loss_dict["ucorloss"] = covloss(x0, x1, alpha_t, dot_alpha, beta_t, dot_beta)
+                if cons_type == "cov":
+                    loss_dict["contrast_loss"] = loss_dict["ustdloss"] + loss_dict["ucorloss"]
+                elif cons_type == "byol":
+                    loss_dict["contrast_loss"] = loss_dict["stdloss"] + loss_dict["corloss"] + loss_dict["meanloss"] 
+                elif cons_type == "covbyol":
+                    loss_dict["contrast_loss"] = loss_dict["ustdloss"] + loss_dict["ucorloss"] + loss_dict["stdloss"] + loss_dict["corloss"] + loss_dict["meanloss"] 
+            elif cons_type.startswith("simcov"):
+                loss_dict["contrast_loss"] = simcov.forward(x1, alpha_t, float(cons_type[len("simcov"):]), True, norm_coeff=0.1)
+            elif cons_type.startswith("mococov"):
+                if GLOBAL_MOCOCOV is None:
+                    GLOBAL_MOCOCOV = DistributedMocoCov(x1.device, x1.shape[0], args.contrast_buffer, x1.flatten(1, -1).shape[1])
+                loss_dict["contrast_loss"] = GLOBAL_MOCOCOV.forward(x1, alpha_t, float(cons_type[len("mococov"):]), True, norm_coeff=0.1)
+            elif cons_type.startswith("emamococov"):
+                if GLOBAL_MOCOCOV is None:
+                    GLOBAL_MOCOCOV = DistributedMocoCov(x1.device, x1.shape[0], args.contrast_buffer, x1.flatten(1, -1).shape[1])
+                loss_dict["contrast_loss"] = GLOBAL_MOCOCOV.forward(x1, alpha_t, float(cons_type[len("emamococov"):]), True, norm_coeff=0.1, z_j=z_j)
+            elif cons_type == "acccov":
+                if GLOBAL_MOCOCOV is None:
+                    GLOBAL_MOCOCOV = DistributedAccumulateCov(x1.device, x1.shape[0], args.contrast_buffer, x1.flatten(1, -1).shape[1])
+                D_t = dot_alpha - dot_beta/beta_t * alpha_t
+                loss_dict["contrast_loss"] = GLOBAL_MOCOCOV.forward(x1, alpha_t, D_t, 1., True, norm_coeff=0.1)
+            elif cons_type == "lacccov":
+                if GLOBAL_MOCOCOV is None:
+                    GLOBAL_MOCOCOV = LabeledAccCov(x1.device, x1.shape[0], args.contrast_buffer, x1.flatten(1, -1).shape[1])
+                D_t = dot_alpha - dot_beta/beta_t * alpha_t
+                loss_dict["contrast_loss"] = GLOBAL_MOCOCOV.forward(x1, data_dict["label"], alpha_t, D_t, 1., True, norm_coeff=0.1)
+            
+            elif cons_type.startswith("lmoco"):
+                if GLOBAL_MOCOCOV is None:
+                    GLOBAL_MOCOCOV = LabelMoco(x1.device, x1.shape[0], args.contrast_buffer, x1.flatten(1, -1).shape[1], float(cons_type[len("lmoco"):]))
+                loss_dict["contrast_posloss"], loss_dict["contrast_negloss"] = GLOBAL_MOCOCOV.forward(x1, data_dict["label"], z_j, except_self=True)
+                loss_dict["contrast_loss"] = loss_dict["contrast_posloss"] + loss_dict["contrast_negloss"]
+            elif cons_type.startswith("ldisp"):
+                if GLOBAL_MOCOCOV is None:
+                    GLOBAL_MOCOCOV = LabelMoco(x1.device, x1.shape[0], args.contrast_buffer, x1.flatten(1, -1).shape[1], float(cons_type[len("ldisp"):]))
+                loss_dict["contrast_posloss"], loss_dict["contrast_negloss"] = GLOBAL_MOCOCOV.disp_forward(x1, data_dict["label"], z_j, except_self=True)
+                loss_dict["contrast_loss"] = loss_dict["contrast_posloss"] + loss_dict["contrast_negloss"]
             elif cons_type == "jac":
+                x0 = beta_t * torch.randn_like(x1) + alpha_t * x1
                 loss_dict["contrast_loss"] = jacloss(x0, x1, alpha_t, dot_alpha, beta_t, dot_beta).mean(dim=0)
+            elif cons_type == "lya":
+                x0 = beta_t * torch.randn_like(x1) + alpha_t * x1
+                j_odsq, tr_j = lyaloss(x0, x1, alpha_t, dot_alpha, beta_t, dot_beta)
+                loss_dict["j_odsq"], loss_dict["tr_j"] = j_odsq.mean(dim=0), tr_j.mean(dim=0)
+                loss_dict["contrast_loss"] = loss_dict["j_odsq"] + loss_dict["tr_j"]
             elif cons_type == "no":
+                x0 = beta_t * torch.randn_like(x1) + alpha_t * x1
                 loss_dict["contrast_loss"] = 0. * InfoNCE(x0, x1, not args.no_ln_contrast)
             else:
                 raise NotImplementedError
 
+
+            ae_loss, tloss_dict = loss_fn(targets, reconstructions, posteriors, epoch, "generator")
+            loss_dict.update(tloss_dict)
             # Process loss dictionary
             autoencoder_logs = {}
             for k, v in loss_dict.items():
@@ -600,138 +1220,10 @@ def train_one_epoch_tokenizer_contrast(
                 else:
                     autoencoder_logs[k] = dist.all_reduce_mean(v)
 
+            GLOBAL_TRAIN_STEP = min(GLOBAL_TRAIN_STEP, 2000)
+            # * min(1, (10000**(GLOBAL_TRAIN_STEP/2000 - 1)))
             loss = ae_loss + args.contrast_weight * loss_dict["contrast_loss"]
-            loss_dict.update(autoencoder_logs)
-
-        # backward pass for generator
-        grad_norm = loss_scaler(loss, optimizer, args.grad_clip, model.parameters())
-
-        # update ema model
-        ema_model.step(model)
-
-        # train discriminator if needed
-        discriminator_logs = {}
-        if epoch >= args.discriminator_start_epoch:
-            # this loss module assumes that both x and reconstructed are in [0, 1]
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                discriminator_loss, loss_dict_discriminator = loss_fn(
-                    targets, reconstructions, posteriors, epoch, mode="discriminator"
-                )
-
-            # Gather the losses across all processes for logging
-            for k, v in loss_dict_discriminator.items():
-                if k in ["logits_real", "logits_fake"]:
-                    discriminator_logs[k] = v.cpu().item() if isinstance(v, Tensor) else v
-                else:
-                    discriminator_logs[k] = dist.all_reduce_mean(v)
-
-            loss_dict.update(discriminator_logs)
-
-            discriminator_grad_norm = discriminator_loss_scaler(
-                discriminator_loss,
-                discriminator_optimizer,
-                args.grad_clip,
-                loss_fn.parameters(),
-            )
-        else:
-            discriminator_grad_norm = 0.0
-
-        # Synchronize and log metrics
-        torch.cuda.synchronize()
-        loss_dict_reduced = {k: dist.all_reduce_mean(v) for k, v in loss_dict.items()}
-        loss_dict_reduced.pop("total_loss", None)
-        total_loss_reduced = sum(loss for k, loss in loss_dict_reduced.items() if "loss" in k)
-
-        # Update metrics
-        samples_per_second_per_gpu = args.batch_size * (step + 1) / (time.perf_counter() - start_time)
-        samples_per_second = samples_per_second_per_gpu * args.world_size
-
-        metric_logger.update(
-            loss=total_loss_reduced,
-            grad_norm=grad_norm,
-            discriminator_grad_norm=discriminator_grad_norm,
-            lr=optimizer.param_groups[0]["lr"],
-            **loss_dict_reduced,
-            **{"samples/s/gpu": samples_per_second_per_gpu, "samples/s": samples_per_second},
-        )
-
-        # Log to writer
-        if wandb_logger is not None and step % args.print_freq == 0:
-            log_dict = {
-                "loss": total_loss_reduced,
-                **loss_dict_reduced,
-                "lr": optimizer.param_groups[0]["lr"],
-                "grad_norm": grad_norm,
-                "discriminator_grad_norm": discriminator_grad_norm,
-                "samples_per_sec_per_gpu": samples_per_second_per_gpu,
-                "samples_per_sec": samples_per_second,
-            }
-            wandb_logger.update(log_dict, step=calib_global_step)
-
-    metric_logger.synchronize_between_processes()
-    logger.info(f"Averaged stats: {metric_logger}")
-    return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
-
-
-def train_one_epoch_tokenizer_contrast_path(
-    args: argparse.Namespace,
-    model: torch.nn.Module,
-    data_loader: torch.utils.data.DataLoader,
-    optimizer: torch.optim.Optimizer,
-    loss_scaler: misc.NativeScalerWithGradNormCount,
-    wandb_logger: WandbLogger | None,
-    epoch: int,
-    ema_model: torch.nn.Module,
-    loss_fn: torch.nn.Module,
-    discriminator_optimizer: torch.optim.Optimizer,
-    discriminator_loss_scaler: misc.NativeScalerWithGradNormCount,
-):
-    model.train(True)
-    metric_file = os.path.join(args.log_dir, "training_metrics.json")
-    metric_logger = MetricLogger(delimiter="  ", output_file=metric_file, prefetch=True)
-    metric_logger.add_meter("lr", SmoothedValue(1, "{value:.6f}"))
-    metric_logger.add_meter("samples/s/gpu", SmoothedValue(args.print_freq, "{avg:.2f}"))
-    steps_per_epoch = len(data_loader)
-    header = f"Epoch: [{epoch}]"
-    logger.info(f"log dir: {args.log_dir}")
-    start_time = time.perf_counter()
-
-    for step, data_dict in enumerate(metric_logger.log_every(data_loader, args.print_freq, header)):
-        # calibrate 1 epoch = 1000 iterations regardless of batch size
-        frac_epoch = step / steps_per_epoch + epoch  # fraction of the current epoch
-        calib_global_step = int(frac_epoch * 1000)
-        x = data_dict["img"]
-
-        x_aug = data_dict["img_aug"]
-
-        optimizer.zero_grad(set_to_none=True)
-        discriminator_optimizer.zero_grad(set_to_none=True)
-
-        # Adjust learning rates
-        misc.adjust_learning_rate(optimizer, frac_epoch, args)
-        misc.adjust_learning_rate(discriminator_optimizer, frac_epoch, args)
-
-        # Forward pass and generator loss
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            results = model(x, x_aug=x_aug)
-            reconstructions, posteriors = results
-            posteriors, aug_posteriors = posteriors.chunk()
-            # Normalize inputs to [0, 1] range for loss function
-            targets = x * 0.5 + 0.5
-            reconstructions = reconstructions * 0.5 + 0.5
-            ae_loss, loss_dict = loss_fn(targets, reconstructions, posteriors, epoch, "generator")
-
-            loss_dict["contrast_loss"] = InfoNCE(posteriors.sample(), aug_posteriors.sample())
-
-            # Process loss dictionary
-            autoencoder_logs = {}
-            for k, v in loss_dict.items():
-                if k in ["discriminator_factor", "d_weight"]:
-                    autoencoder_logs[k] = v.cpu().item() if isinstance(v, Tensor) else v
-                else:
-                    autoencoder_logs[k] = dist.all_reduce_mean(v)
-
-            loss = ae_loss + loss_dict["contrast_loss"]
+            GLOBAL_TRAIN_STEP += 1
             loss_dict.update(autoencoder_logs)
 
         # backward pass for generator
@@ -1584,6 +2076,7 @@ def precompute_encoding(
             tstds.append(std)
         # count how many images we've processed so far
         mean = torch.stack(tmeans, dim=1)
+        # print(mean.mean(dim=0), mean.std(dim=0))
         std = torch.stack(tstds, dim=1)
         means.append(mean.cpu())
         stds.append(std.cpu())

@@ -53,7 +53,7 @@ def main(args: argparse.Namespace) -> int:
 
     # setup distributed training
     if distributed.is_enabled():
-        model = torch.nn.parallel.DistributedDataParallel(model, find_unused_parameters=True)
+        model = torch.nn.parallel.DistributedDataParallel(model, find_unused_parameters=True, static_graph=True)
         loss_fn = torch.nn.parallel.DistributedDataParallel(loss_fn, find_unused_parameters=True)
 
     # get models without DDP wrapper
@@ -156,6 +156,9 @@ def get_args_parser():
     parser.add_argument("--gamma", default=0.0, type=float, help="noise standard deviation for training")
     parser.add_argument("--use_additive_noise", action="store_true")
 
+
+    parser.add_argument("--max_alpha", default=0.99, type=float, help="noise standard deviation for training")
+    parser.add_argument("--use_aug", action="store_true")
     parser.add_argument("--no_load_ckpt", action="store_true")
     parser.add_argument("--train_decoder_only", action="store_true")
     parser.add_argument("--no_freeze_enc_head", action="store_true")
@@ -166,9 +169,11 @@ def get_args_parser():
     parser.add_argument("--perceptual_loss", type=str, default="lpips-convnext_s-1.0-0.1")
     parser.add_argument("--perceptual_weight", default=1.0, type=float)
     parser.add_argument("--contrast_weight", default=1.0, type=float)
+    parser.add_argument("--contrast_buffer", default=20, type=int)
     parser.add_argument("--logvar_init", default=0.0, type=float)
     parser.add_argument("--discriminator_start_epoch", default=20, type=int)
     parser.add_argument("--discriminator_weight", default=0.5, type=float)
+    parser.add_argument("--d_loss_weight", default=1.0, type=float)
     parser.add_argument("--kl_loss_weight", default=1e-6, type=float)
 
     # logging parameters

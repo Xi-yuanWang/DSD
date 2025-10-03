@@ -273,8 +273,33 @@ def create_generation_model(args):
             grad_checkpointing=args.grad_checkpointing,
             legacy_mode=args.legacy_mode, # legacy mode: cfg on the first three channels only
         )
+        cloned_model = models.DiT_models[args.model](
+            img_size=args.img_size,
+            patch_size=args.patch_size,
+            tokenizer_patch_size=args.tokenizer_patch_size,
+            token_channels=args.token_channels,
+            label_drop_prob=args.label_drop_prob,
+            num_classes=args.num_classes,
+            num_sampling_steps=args.num_sampling_steps,
+            force_one_d_seq=args.force_one_d_seq,
+            grad_checkpointing=args.grad_checkpointing,
+            legacy_mode=args.legacy_mode, # legacy mode: cfg on the first three channels only
+        )
     elif args.model in models.SiT_models:
         model = models.SiT_models[args.model](
+            img_size=args.img_size,
+            patch_size=args.patch_size,
+            tokenizer_patch_size=args.tokenizer_patch_size,
+            token_channels=args.token_channels,
+            label_drop_prob=args.label_drop_prob,
+            num_classes=args.num_classes,
+            num_sampling_steps=args.num_sampling_steps,
+            grad_checkpointing=args.grad_checkpointing,
+            force_one_d_seq=args.force_one_d_seq,
+            legacy_mode=args.legacy_mode, # legacy mode: cfg on the first three channels only
+            qk_norm=args.qk_norm,
+        )
+        cloned_model = models.SiT_models[args.model](
             img_size=args.img_size,
             patch_size=args.patch_size,
             tokenizer_patch_size=args.tokenizer_patch_size,
@@ -301,8 +326,37 @@ def create_generation_model(args):
             legacy_mode=args.legacy_mode, # legacy mode: cfg on the first three channels only
             qk_norm=args.qk_norm,
         )
+        cloned_model = models.LightningDiT_models[args.model](
+            img_size=args.img_size,
+            patch_size=args.patch_size,
+            tokenizer_patch_size=args.tokenizer_patch_size,
+            token_channels=args.token_channels,
+            label_drop_prob=args.label_drop_prob,
+            num_classes=args.num_classes,
+            num_sampling_steps=args.num_sampling_steps,
+            force_one_d_seq=args.force_one_d_seq,
+            grad_checkpointing=args.grad_checkpointing,
+            legacy_mode=args.legacy_mode, # legacy mode: cfg on the first three channels only
+            qk_norm=args.qk_norm,
+        )
     elif args.model in models.ARDiff_models:
         model = models.ARDiff_models[args.model](
+            img_size=args.img_size,
+            patch_size=args.patch_size,
+            tokenizer_patch_size=args.tokenizer_patch_size,
+            token_channels=args.token_channels,
+            label_drop_prob=args.label_drop_prob,
+            num_classes=args.num_classes,
+            num_sampling_steps=args.num_sampling_steps,
+            diffloss_d=args.diffloss_d,
+            diffloss_w=args.diffloss_w,
+            diffusion_batch_mul=args.diffusion_batch_mul,
+            noise_schedule=args.noise_schedule,
+            force_one_d_seq=args.force_one_d_seq,
+            grad_checkpointing=args.grad_checkpointing,
+            order=args.order,
+        )
+        cloned_model = models.ARDiff_models[args.model](
             img_size=args.img_size,
             patch_size=args.patch_size,
             tokenizer_patch_size=args.tokenizer_patch_size,
@@ -339,17 +393,39 @@ def create_generation_model(args):
             force_one_d_seq=args.force_one_d_seq,
             no_dropout_in_mlp=args.no_dropout_in_mlp,
         )
+        cloned_model = models.MAR_models[args.model](
+            img_size=args.img_size,
+            patch_size=args.patch_size,
+            tokenizer_patch_size=args.tokenizer_patch_size,
+            token_channels=args.token_channels,
+            label_drop_prob=args.label_drop_prob,
+            num_classes=args.num_classes,
+            num_sampling_steps=args.num_sampling_steps,
+            diffloss_d=args.diffloss_d,
+            diffloss_w=args.diffloss_w,
+            diffusion_batch_mul=args.diffusion_batch_mul,
+            noise_schedule=args.noise_schedule,
+            attn_dropout=args.attn_dropout,
+            proj_dropout=args.proj_dropout,
+            buffer_size=args.buffer_size,
+            mask_ratio_min=args.mask_ratio_min,
+            grad_checkpointing=args.grad_checkpointing,
+            force_one_d_seq=args.force_one_d_seq,
+            no_dropout_in_mlp=args.no_dropout_in_mlp,
+        )
     else:
         raise ValueError(f"Unsupported model {args.model}")
 
     model.cuda()
+    cloned_model.cuda()
     logger.info("====Model=====")
     logger.info(model)
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     logger.info(f"{args.model} Parameters: {n_params / 1e6:.2f}M ({n_params:,})")
 
     # ema model
-    ema = models.SimpleEMAModel(model, decay=args.ema_rate)
+    cloned_model.load_state_dict(model.state_dict())
+    ema = models.SimpleEMAModelNew(cloned_model, decay=args.ema_rate)
     return model, tokenizer, ema
 
 
@@ -360,8 +436,20 @@ def create_reconstruction_model(args):
             load_ckpt=not getattr(args, "no_load_ckpt", False),
             gamma=args.gamma,
         )
+        cloned_model = models.VAE_models[args.model](
+            load_ckpt=not getattr(args, "no_load_ckpt", False),
+            gamma=args.gamma,
+        )
     elif args.model in models.DeTok_models:
         model = models.DeTok_models[args.model](
+            img_size=args.img_size,
+            patch_size=args.patch_size,
+            token_channels=args.token_channels,
+            mask_ratio=args.mask_ratio,
+            gamma=args.gamma,
+            use_znorm=args.use_znorm
+        )
+        cloned_model = models.DeTok_models[args.model](
             img_size=args.img_size,
             patch_size=args.patch_size,
             token_channels=args.token_channels,
@@ -377,7 +465,8 @@ def create_reconstruction_model(args):
     logger.info(model)
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     logger.info(f"{args.model} Trainable Parameters: {n_params / 1e6:.2f}M ({n_params:,})")
-    ema = models.SimpleEMAModel(model, decay=args.ema_rate)
+    cloned_model.load_state_dict(model.state_dict())
+    ema = models.SimpleEMAModelNew(cloned_model, decay=args.ema_rate)
     return model, ema
 
 
@@ -431,7 +520,8 @@ def create_loss_module(args):
         perceptual_loss=getattr(args, "perceptual_loss", "lpips-convnext_s-1.0-0.1"),
         perceptual_weight=getattr(args, "perceptual_weight", 1.1),
         kl_weight=args.kl_loss_weight,
-        logvar_init=getattr(args, "logvar_init", 0.0)
+        logvar_init=getattr(args, "logvar_init", 0.0),
+        d_loss_weight=args.d_loss_weight
     )
     loss_module.cuda()
     logger.info("====Loss Module=====")

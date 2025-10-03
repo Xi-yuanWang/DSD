@@ -80,6 +80,29 @@ def hinge_d_loss(logits_real: Tensor, logits_fake: Tensor) -> Tensor:
     d_loss = 0.5 * (loss_real + loss_fake)
     return d_loss
 
+def hinge_d_sq_loss(logits_real: Tensor, logits_fake: Tensor) -> Tensor:
+    """Hinge loss for discrminator.
+
+    This function is borrowed from
+    https://github.com/CompVis/taming-transformers/blob/master/taming/modules/losses/vqperceptual.py#L20
+    """
+    loss_real = torch.mean(F.relu(1.0 - logits_real).square())
+    loss_fake = torch.mean(F.relu(1.0 + logits_fake).square())
+    d_loss = 0.5 * (loss_real + loss_fake)
+    return d_loss
+
+
+def ce_loss(logits_real: Tensor, logits_fake: Tensor) -> Tensor:
+    """Hinge loss for discrminator.
+
+    This function is borrowed from
+    https://github.com/CompVis/taming-transformers/blob/master/taming/modules/losses/vqperceptual.py#L20
+    """
+    loss_real = 2 * torch.mean(-F.logsigmoid(logits_real)) # to avoid logits decrease in unknown pattern
+    loss_fake = torch.mean(-F.logsigmoid(-logits_fake))
+    d_loss = 0.5 * (loss_real + loss_fake)
+    return d_loss
+
 
 class LPIPS(nn.Module):
     def __init__(self, ckpt_pth="work_dirs/ckpts/lpips", use_dropout=True):
@@ -232,6 +255,7 @@ class NLayerDiscriminator(nn.Module):
         sequence += [nn.Conv2d(ndf * nf_mult, 1, kernel_size=kw, stride=1, padding=padw)]
         self.main = nn.Sequential(*sequence)
 
+    @torch.compile
     def forward(self, input: Tensor) -> Tensor:
         return self.main(input)
 
@@ -271,6 +295,7 @@ class PerceptualLoss(torch.nn.Module):
         for param in self.parameters():
             param.requires_grad = False
 
+    @torch.compile
     def forward(self, inputs: Tensor, pred: Tensor) -> Tensor:
         """Computes the perceptual loss.
 
@@ -336,16 +361,21 @@ class ReconstructionLoss(nn.Module):
         reconstruction_weight: float = 1.0,
         kl_weight: float = 1e-6,
         logvar_init: float = 0.0,
+        d_loss_weight: float = 1.0
     ):
         super().__init__()
         self.reconstruction_loss = reconstruction_loss
         self.reconstruction_weight = reconstruction_weight
 
-        self.perceptual_loss = PerceptualLoss(perceptual_loss).eval()
         self.perceptual_weight = perceptual_weight
-
+        if self.perceptual_weight > 0:
+            self.perceptual_loss = PerceptualLoss(perceptual_loss).eval()
+        else:
+            self.perceptual_loss = None
+        
         self.discriminator = NLayerDiscriminator()
         self.discriminator_weight = discriminator_weight
+        self.d_loss_weight = d_loss_weight
         self.discriminator_start_epoch = discriminator_start_epoch
 
         self.kl_weight = kl_weight
@@ -426,8 +456,11 @@ class ReconstructionLoss(nn.Module):
             raise ValueError(f"unsuppored reconstruction_loss {self.reconstruction_loss}")
         reconstruction_loss *= self.reconstruction_weight
 
-        # compute perceptual loss
-        perceptual_loss = self.perceptual_loss(inputs, reconstructions).mean()
+        if self.perceptual_weight > 0:
+            # compute perceptual loss
+            perceptual_loss = self.perceptual_loss(inputs, reconstructions).mean()
+        else:
+            perceptual_loss = torch.zeros((), device=inputs.device)
 
         # compute discriminator loss
         generator_loss = torch.zeros((), device=inputs.device)
@@ -479,17 +512,17 @@ class ReconstructionLoss(nn.Module):
         epoch: int,
     ) -> tuple[Tensor, dict[Text, Tensor]]:
         """discriminator training step"""
-        discriminator_factor = 1.0 if self.should_discriminator_be_trained(epoch) else 0
+        discriminator_factor = self.d_loss_weight if self.should_discriminator_be_trained(epoch) else 0
 
         # turn the gradients on
         for param in self.discriminator.parameters():
             param.requires_grad = True
 
-        real_images = inputs.detach().requires_grad_(True)
+        real_images = inputs.detach()# .requires_grad_(True)
         logits_real = self.discriminator(real_images)
         logits_fake = self.discriminator(reconstructions.detach())
 
-        discriminator_loss = discriminator_factor * hinge_d_loss(
+        discriminator_loss = discriminator_factor * hinge_d_sq_loss(
             logits_real=logits_real, logits_fake=logits_fake
         )
 

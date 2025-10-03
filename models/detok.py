@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from einops import rearrange
 from einops.layers.torch import Rearrange
 from torch import Tensor
+import torch.utils.checkpoint
 
 from models.model_utils import SIZE_DICT
 
@@ -111,6 +112,7 @@ class Block(nn.Module):
         self.attn = Attention(dim, num_heads)
         self.mlp = SwiGLUFFN(dim, int(2 / 3 * dim * mlp_ratio))
 
+    @torch.compile
     def forward(self, x: Tensor, rope: Tensor = None) -> Tensor:
         x = x + self.attn(self.norm1(x), rope=rope)
         x = x + self.mlp(self.norm2(x))
@@ -135,15 +137,16 @@ class Encoder(nn.Module):
         use_tail_norm: bool=False
     ) -> None:
         super().__init__()
-        self.tail_norm = nn.RMSNorm(token_channels, elementwise_affine=False) if use_tail_norm else nn.Identity()
         self.img_size = img_size
         self.patch_size = patch_size
         self.grid_size = self.img_size // self.patch_size
+        self.seq_len = self.grid_size**2
         self.model_size = model_size
+        self.tail_norm = nn.SyncBatchNorm(self.seq_len * token_channels, affine=False, momentum=0.01) if use_tail_norm else nn.Identity() #nn.RMSNorm(token_channels, elementwise_affine=False) if use_tail_norm else nn.Identity()
         # needs to split into mean and std
         self.token_channels = token_channels * 2
         self.mask_ratio = mask_ratio
-        self.seq_len = self.grid_size**2
+        
 
         size_dict = SIZE_DICT[self.model_size]
         num_layers, num_heads, width = size_dict["layers"], size_dict["heads"], size_dict["width"]
@@ -185,7 +188,7 @@ class Encoder(nn.Module):
         x = x.reshape(bsz, chans, h_ * patch_size, w_ * patch_size)
         return x
 
-    def mae_random_masking(self, x: Tensor, mask_ratio: float = -1, aug: bool=False):
+    def mae_random_masking(self, x: Tensor, mask_ratio: float = -1, aug: bool=False, return_id_keep: bool=False):
         """apply masked autoencoding random masking."""
         bsz, seq_len, chans = x.shape
         # mask: 0 for visible, 1 for masked
@@ -216,22 +219,28 @@ class Encoder(nn.Module):
         mask = torch.gather(mask, dim=1, index=ids_restore)
         if aug:
             ids_restore = ids_restore[:bsz//2]
-        return x_visible, mask, ids_restore, rope_visible
+        if return_id_keep:
+            return x_visible, mask, ids_restore, rope_visible, ids_keep
+        else:
+            return x_visible, mask, ids_restore, rope_visible
 
-    def forward(self, x: Tensor, mask_ratio: float = -1, aug: bool=False):
+    def forward(self, x: Tensor, mask_ratio: float = -1, aug: bool=False, checkpoint: bool=False):
         """forward pass through encoder."""
         x = self.patch_embed(x) + self.positional_embedding
         x, _, ids_restore, rope = self.mae_random_masking(x, mask_ratio=mask_ratio, aug=aug)
 
         x = self.ln_pre(x)
         for block in self.transformer:
-            x = block(x, rope)
+            if checkpoint:
+                x = torch.utils.checkpoint.checkpoint(block.forward, x, rope)
+            else:
+                x = block(x, rope)
         x = self.ln_post(x)
 
         tokens: Tensor = self.latent_head(x)
 
         mean, logvar = tokens.chunk(2, -1)
-        tokens = torch.concat((self.tail_norm(mean), logvar), dim=-1)
+        tokens = torch.concat((self.tail_norm(mean.flatten(1, -1)).unflatten(1, mean.shape[1:]), logvar), dim=-1)
 
         return tokens, ids_restore
 
@@ -249,7 +258,7 @@ class Decoder(nn.Module):
     ) -> None:
         super().__init__()
         
-        self.head_norm = nn.RMSNorm(token_channels, elementwise_affine=False) if use_head_norm else nn.Identity()
+        self.head_norm = nn.Identity()#nn.RMSNorm(token_channels, elementwise_affine=False) if use_head_norm else nn.Identity()
         self.img_size = img_size
         self.patch_size = patch_size
         self.grid_size = self.img_size // self.patch_size
@@ -290,7 +299,7 @@ class Decoder(nn.Module):
         params_M = sum(p.numel() for p in self.parameters() if p.requires_grad) / 1e6
         logger.info(f"[DeTok-Decoder] params: {params_M:.2f}M, {model_size}-{num_layers}-{width}")
 
-    def forward(self, z_latents: Tensor, ids_restore: Tensor | None = None) -> Tensor:
+    def forward(self, z_latents: Tensor, ids_restore: Tensor | None = None, checkpoint=False) -> Tensor:
         """forward pass through decoder."""
         z_latents = self.head_norm(z_latents)
         z = self.decoder_embed(z_latents)
@@ -308,7 +317,10 @@ class Decoder(nn.Module):
         z = self.ln_pre(z)
         rope = self.rope_tensor.expand(bsz, -1, -1)
         for block in self.transformer:
-            z = block(z, rope)
+            if checkpoint:
+                z = torch.utils.checkpoint.checkpoint(block.forward, z, rope)
+            else:
+                z = block(z, rope)
         z = self.ln_post(z)
 
         z = self.ffn(z)  # embed -> patch
@@ -448,9 +460,9 @@ class DeTok(nn.Module):
         z = self.encoder(x, mask_ratio=0.0)[0]
         return self.to_posteriors(z)
 
-    def encode(self, x: Tensor, sampling: bool = False, mask_ratio: float = -1, noise_level: float = -1.0, aug: bool=False):
+    def encode(self, x: Tensor, sampling: bool = False, mask_ratio: float = -1, noise_level: float = -1.0, aug: bool=False, checkpoint: bool=False):
         """encode image into latent tokens."""
-        z, ids_restore = self.encoder(x, mask_ratio=mask_ratio, aug=aug)
+        z, ids_restore = self.encoder(x, mask_ratio=mask_ratio, aug=aug, checkpoint=checkpoint)
 
         posteriors = self.to_posteriors(z)
         z_latents = posteriors.sample() if sampling else posteriors.mean
@@ -471,7 +483,8 @@ class DeTok(nn.Module):
 
         return z_latents, posteriors, ids_restore
 
-    def forward(self, x: Tensor, x_aug: Tensor=None):
+    @torch.compile
+    def forward(self, x: Tensor, x_aug: Tensor=None, checkpoint=False):
         """forward pass through the entire model."""
         '''
         assert x.shape == x_aug.shape
@@ -480,10 +493,10 @@ class DeTok(nn.Module):
         B = x.shape[0]
         if aug:
             x = torch.concat((x, x_aug), dim=0)
-        z_latents, result_dict, ids_restore = self.encode(x, sampling=self.training, aug=aug)
+        z_latents, result_dict, ids_restore = self.encode(x, sampling=self.training, aug=aug, checkpoint=checkpoint)
         if aug:
             z_latents = z_latents[:B]
-        decoded = self.decoder(z_latents, ids_restore=ids_restore)
+        decoded = self.decoder(z_latents, ids_restore=ids_restore, checkpoint=checkpoint)
         return decoded, result_dict
 
     def tokenize(self, x: Tensor, sampling: bool = False) -> Tensor:
