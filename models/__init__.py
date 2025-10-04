@@ -6,3 +6,4 @@ from .ema import SimpleEMAModel, SimpleEMAModelNew
 from .lightningdit import LightningDiT_models
 from .mar import MAR_models
 from .sit import SiT_models
+from .difftok import FlowTok_models

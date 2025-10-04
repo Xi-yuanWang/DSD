@@ -1295,6 +1295,157 @@ def train_one_epoch_tokenizer_contrast(
     logger.info(f"Averaged stats: {metric_logger}")
     return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
 
+def grad_leak(x, ratio: float=0.01):
+    return ratio * x + (1-ratio) * x.detach() 
+
+def train_one_epoch_flowtok(
+    args: argparse.Namespace,
+    model: torch.nn.Module,
+    data_loader: torch.utils.data.DataLoader,
+    optimizer: torch.optim.Optimizer,
+    loss_scaler: misc.NativeScalerWithGradNormCount,
+    wandb_logger: WandbLogger | None,
+    epoch: int,
+    ema_model: torch.nn.Module,
+    loss_fn: torch.nn.Module,
+    discriminator_optimizer: torch.optim.Optimizer,
+    discriminator_loss_scaler: misc.NativeScalerWithGradNormCount,
+):
+    #torch.autograd.set_detect_anomaly(True)
+    #torch._dynamo.config.disable = True
+    torch.cuda.empty_cache()
+    model.train(True)
+    ema_model.eval()
+
+    metric_file = os.path.join(args.log_dir, "training_metrics.json")
+    metric_logger = MetricLogger(delimiter="  ", output_file=metric_file, prefetch=True)
+    metric_logger.add_meter("lr", SmoothedValue(1, "{value:.6f}"))
+    metric_logger.add_meter("samples/s/gpu", SmoothedValue(args.print_freq, "{avg:.2f}"))
+    steps_per_epoch = len(data_loader)
+    header = f"Epoch: [{epoch}]"
+    logger.info(f"log dir: {args.log_dir}")
+    start_time = time.perf_counter()
+
+    for step, data_dict in enumerate(metric_logger.log_every(data_loader, args.print_freq, header)):
+        # calibrate 1 epoch = 1000 iterations regardless of batch size
+        frac_epoch = step / steps_per_epoch + epoch  # fraction of the current epoch
+        calib_global_step = int(frac_epoch * 1000)
+        x = data_dict["img"]
+
+        x_aug = data_dict["img_aug"]
+
+        optimizer.zero_grad(set_to_none=True)
+        discriminator_optimizer.zero_grad(set_to_none=True)
+
+        # Adjust learning rates
+        misc.adjust_learning_rate(optimizer, frac_epoch, args)
+        misc.adjust_learning_rate(discriminator_optimizer, frac_epoch, args)
+
+        # Forward pass and generator loss
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            t = torch.rand((x.shape[0], 1, 1), device=x.device, dtype=x.dtype)
+
+            if False:
+                # cosine path
+                beta_t = torch.cos(0.5*torch.pi * t)
+                dot_beta = -0.5*torch.pi*torch.sin(0.5*torch.pi * t)
+                alpha_t = torch.sin(0.5*torch.pi * t)
+                dot_alpha = 0.5*torch.pi * torch.cos(0.5*torch.pi * t)
+            else:
+                beta_t = 1 - t
+                dot_beta = torch.zeros_like(t)-1
+                alpha_t = t
+                dot_alpha = torch.zeros_like(t)+1
+
+            z, pathz, y, haty, re_z = model(x, data_dict["label"], alpha_t, beta_t, checkpoint=True)
+            targets = x * 0.5 + 0.5
+            reconstructions = y * 0.5 + 0.5
+
+            loss_dict = {"diff_loss": (re_z - grad_leak(z, args.diff_leak)).square().mean()}
+            ae_loss, tloss_dict = loss_fn(targets, reconstructions, None, epoch, "generator")
+            loss_dict.update(tloss_dict)
+            
+            loss = ae_loss + args.diff_weight * loss_dict["diff_loss"]
+
+            # Process loss dictionary
+            autoencoder_logs = {}
+            for k, v in loss_dict.items():
+                if k in ["discriminator_factor", "d_weight"]:
+                    autoencoder_logs[k] = v.cpu().item() if isinstance(v, Tensor) else v
+                else:
+                    autoencoder_logs[k] = dist.all_reduce_mean(v)
+
+            loss_dict.update(autoencoder_logs)
+
+        # backward pass for generator
+        grad_norm = loss_scaler(loss, optimizer, args.grad_clip, model.parameters())
+
+        # update ema model
+        ema_model.step(model)
+
+        # train discriminator if needed
+        discriminator_logs = {}
+        if epoch >= args.discriminator_start_epoch:
+            # this loss module assumes that both x and reconstructed are in [0, 1]
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                discriminator_loss, loss_dict_discriminator = loss_fn(
+                    targets, reconstructions, None, epoch, mode="discriminator"
+                )
+
+            # Gather the losses across all processes for logging
+            for k, v in loss_dict_discriminator.items():
+                if k in ["logits_real", "logits_fake"]:
+                    discriminator_logs[k] = v.cpu().item() if isinstance(v, Tensor) else v
+                else:
+                    discriminator_logs[k] = dist.all_reduce_mean(v)
+
+            loss_dict.update(discriminator_logs)
+
+            discriminator_grad_norm = discriminator_loss_scaler(
+                discriminator_loss,
+                discriminator_optimizer,
+                args.grad_clip,
+                loss_fn.parameters(),
+            )
+        else:
+            discriminator_grad_norm = 0.0
+
+        # Synchronize and log metrics
+        torch.cuda.synchronize()
+        loss_dict_reduced = {k: dist.all_reduce_mean(v) for k, v in loss_dict.items()}
+        loss_dict_reduced.pop("total_loss", None)
+        total_loss_reduced = sum(loss for k, loss in loss_dict_reduced.items() if "loss" in k)
+
+        # Update metrics
+        samples_per_second_per_gpu = args.batch_size * (step + 1) / (time.perf_counter() - start_time)
+        samples_per_second = samples_per_second_per_gpu * args.world_size
+
+        metric_logger.update(
+            loss=total_loss_reduced,
+            grad_norm=grad_norm,
+            discriminator_grad_norm=discriminator_grad_norm,
+            lr=optimizer.param_groups[0]["lr"],
+            **loss_dict_reduced,
+            **{"samples/s/gpu": samples_per_second_per_gpu, "samples/s": samples_per_second},
+        )
+
+        # Log to writer
+        if wandb_logger is not None and step % args.print_freq == 0:
+            log_dict = {
+                "loss": total_loss_reduced,
+                **loss_dict_reduced,
+                "lr": optimizer.param_groups[0]["lr"],
+                "grad_norm": grad_norm,
+                "discriminator_grad_norm": discriminator_grad_norm,
+                "samples_per_sec_per_gpu": samples_per_second_per_gpu,
+                "samples_per_sec": samples_per_second,
+            }
+            wandb_logger.update(log_dict, step=calib_global_step)
+
+    metric_logger.synchronize_between_processes()
+    logger.info(f"Averaged stats: {metric_logger}")
+    return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
+
 
 def get_img_save_format(grid, max_pixels=2_000_000):
     grid_height, grid_width = grid.shape[-2:]

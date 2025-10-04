@@ -152,6 +152,9 @@ torchrun --nproc_per_node=8 --nnodes=$num_nodes --node_rank=${NODE_RANK} --maste
 ```
 # initial recon 0.0243  perceptual_loss: 0.3082
 
+nohup torchrun --nproc_per_node=8 main_flowtok.py --project flowtok --exp_name flowtok_debug --use_znorm --batch_size 128 --model FlowTok_SS --token_channels 64 --mask_ratio 0.6 --noise_ratio 0.3 --epochs 100 --discriminator_start_epoch 50 --perceptual_weight 1. --reconstruction_weight 16 --diff_weight 1. --diff_leak 0.0001 --warmup_rate 0.02 --data_path /data/imagenet/train --auto_resume  --vis_freq 1 > flowtok.debug.out &
+
+
 nohup torchrun --nproc_per_node=8 main_contrast.py --project contrast --exp_name simcov1.0 --use_znorm --batch_size 256 --model detok_BB --gamma 1.0 --mask_ratio 0.0 --epochs 50 --discriminator_start_epoch 10 --perceptual_weight 1. --vis_freq 1 --warmup_rate 0.02 --data_path /data/imagenet/train --cons_type simcov1.0 --contrast_weight 0.01 --auto_resume --load_from released_model/detok-BB-gamm3.0-m0.7.pth >> contrast.simcov1.0.out & 
 
 nohup torchrun --nproc_per_node=8 main_contrast.py --project contrast --exp_name simcov0.3 --use_znorm --batch_size 224 --model detok_BB --gamma 1.0 --mask_ratio 0.0 --epochs 50 --discriminator_start_epoch 0 --perceptual_weight 1. --vis_freq 1 --warmup_rate 0.02 --data_path /data/imagenet/train --cons_type simcov0.3 --contrast_weight 0.1 --auto_resume --load_from released_model/detok-BB-gamm3.0-m0.7.pth --discriminator_weight 0.5 --d_loss_weight 1.0 > contrast.simcov0.3.out & 

@@ -457,10 +457,28 @@ def create_reconstruction_model(args):
             gamma=args.gamma,
             use_znorm=args.use_znorm
         )
+    elif args.model in models.FlowTok_models:
+        model = models.FlowTok_models[args.model](
+            img_size=args.img_size,
+            patch_size=args.patch_size,
+            token_channels=args.token_channels,
+            mask_ratio=args.mask_ratio,
+            noise_ratio=args.noise_ratio,
+            use_znorm=args.use_znorm
+        )
+        cloned_model = models.FlowTok_models[args.model](
+            img_size=args.img_size,
+            patch_size=args.patch_size,
+            token_channels=args.token_channels,
+            mask_ratio=args.mask_ratio,
+            noise_ratio=args.noise_ratio,
+            use_znorm=args.use_znorm
+        )
     else:
         raise ValueError(f"Unsupported model {args.model}")
 
     model.cuda()
+    cloned_model.cuda()
     logger.info("====Model=====")
     logger.info(model)
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -521,7 +539,8 @@ def create_loss_module(args):
         perceptual_weight=getattr(args, "perceptual_weight", 1.1),
         kl_weight=args.kl_loss_weight,
         logvar_init=getattr(args, "logvar_init", 0.0),
-        d_loss_weight=args.d_loss_weight
+        d_loss_weight=args.d_loss_weight,
+        reconstruction_weight=getattr(args, "reconstruction_weight", 1.0),
     )
     loss_module.cuda()
     logger.info("====Loss Module=====")
