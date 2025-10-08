@@ -21,7 +21,7 @@ from utils.builders import (
     create_vis_dataloader,
 )
 from utils.misc import ckpt_resume, save_checkpoint
-from utils.train_utils import evaluate_tokenizer, setup, train_one_epoch_flowtok, visualize_tokenizer
+from utils.train_utils import evaluate_tokenizer, setup, train_one_epoch_flowtok, visualize_tokenizer, visualize_flowtok
 
 # performance optimizations
 torch.backends.cuda.matmul.allow_tf32 = True
@@ -41,6 +41,8 @@ def main(args: argparse.Namespace) -> int:
     data_loader_val = create_val_dataloader(args)
     data_loader_vis = create_vis_dataloader(args)
     vis_iterator = iter(data_loader_vis)
+    vis_base = next(vis_iterator)
+    visgen_base = next(iter(data_loader_train))
 
     # initialize models and optimizers
     model, ema_model = create_reconstruction_model(args)
@@ -67,10 +69,11 @@ def main(args: argparse.Namespace) -> int:
     )
 
     # initial visualization
-    visualize_tokenizer(args, model_wo_ddp, ema_model, next(vis_iterator), args.start_epoch)
-
     if args.vis_only:
+        visualize_flowtok(args, model_wo_ddp, ema_model, visgen_base, 0)
         return 0
+    else:
+        visualize_tokenizer(args, model_wo_ddp, ema_model, vis_base, args.start_epoch)
 
     # evaluation-only mode
     if args.evaluate:
@@ -115,7 +118,8 @@ def main(args: argparse.Namespace) -> int:
 
         # periodic visualization
         if (epoch + 1) % args.vis_freq == 0:
-            visualize_tokenizer(args, model_wo_ddp, ema_model, next(vis_iterator), epoch)
+            visualize_tokenizer(args, model_wo_ddp, ema_model, vis_base, epoch)
+            visualize_flowtok(args, model_wo_ddp, ema_model, visgen_base, epoch)
 
         # online evaluation
         if (args.online_eval and (epoch + 1) % args.eval_freq == 0 and (epoch + 1) != args.epochs):
@@ -151,6 +155,7 @@ def get_args_parser():
     parser.add_argument("--token_channels", default=16, type=int)
     parser.add_argument("--img_size", default=256, type=int)
     parser.add_argument("--patch_size", default=16, type=int)
+    parser.add_argument("--extra_tokens", default=8, type=int)
 
     parser.add_argument("--mask_ratio", default=0.0, type=float)
     parser.add_argument("--noise_ratio", default=0.0, type=float)
@@ -170,12 +175,18 @@ def get_args_parser():
     parser.add_argument("--perceptual_weight", default=1.0, type=float)
     parser.add_argument("--diff_weight", default=1.0, type=float)
     parser.add_argument("--diff_leak", default=0.001, type=float)
+    parser.add_argument("--denoise_weight", default=1.0, type=float)
+    parser.add_argument("--denoise_leak", default=0.001, type=float)
     parser.add_argument("--logvar_init", default=0.0, type=float)
     parser.add_argument("--discriminator_start_epoch", default=20, type=int)
     parser.add_argument("--discriminator_weight", default=0.5, type=float)
     parser.add_argument("--d_loss_weight", default=1.0, type=float)
     parser.add_argument("--kl_loss_weight", default=1e-6, type=float)
     parser.add_argument("--reconstruction_weight", default=1e-6, type=float)
+    parser.add_argument("--cov_weight", default=1.0, type=float)
+    parser.add_argument("--byol_weight", default=1.0, type=float)
+    parser.add_argument("--diffbyol_weight", default=1.0, type=float)
+    parser.add_argument("--diff_img_ratio", default=1.0, type=float)
 
     # logging parameters
     parser.add_argument("--output_dir", default="./work_dirs")
@@ -209,6 +220,7 @@ def get_args_parser():
     parser.add_argument("--warmup_rate", type=float, default=0.25)
     parser.add_argument("--ema_rate", default=0.999, type=float)
     parser.add_argument("--weight_decay", type=float, default=1e-4)
+    parser.add_argument("--allwd", action="store_true")
     parser.add_argument("--grad_clip", type=float, default=3.0)
     parser.add_argument("--grad_checkpointing", action="store_true", help="Use gradient checkpointing")
     parser.add_argument("--beta1", type=float, default=0.9, help="Beta1 for AdamW optimizer")

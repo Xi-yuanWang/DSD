@@ -3,6 +3,9 @@ precompute_latent
 cache
 download.py
 
+dinov2*
+dinov3*
+
 data/
 data
 work_dirs/

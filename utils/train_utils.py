@@ -104,7 +104,7 @@ def vis_precompute_debug(
         # calibrate 1 epoch = 1000 iterations regardless of batch size
 
         x, labels = data_dict["img"], data_dict["label"]
-        x = tokenizer.mean_std_to_token(x.cuda())
+        # x = tokenizer.mean_std_to_token(x.cuda())
         reconstructed_images = tokenizer.detokenize(x)
         reconstructed_images = dist.concat_all_gather(reconstructed_images).cpu()
         if dist.is_main_process():
@@ -156,7 +156,7 @@ def train_one_epoch_generator_cache(
 
         x, labels = data_dict["img"], data_dict["label"]
 
-        x = tokenizer.mean_std_to_token(x)
+        # x = tokenizer.mean_std_to_token(x)
 
         misc.adjust_learning_rate(optimizer, frac_epoch, args)
         # forward pass
@@ -1298,6 +1298,49 @@ def train_one_epoch_tokenizer_contrast(
 def grad_leak(x, ratio: float=0.01):
     return ratio * x + (1-ratio) * x.detach() 
 
+class DistributedBarlowTwinsLoss(nn.Module):
+    def __init__(self, use_norm=False):
+        super(DistributedBarlowTwinsLoss, self).__init__()
+        self.use_norm = use_norm
+        self.world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
+        self.rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+
+    @torch.compile
+    def covmat(self, a: Tensor, b: Tensor):
+        if self.use_norm:
+            a = (a-a.mean(dim=0))/(a.std(dim=0).clamp_min_(1e-3))
+            b = (b-b.mean(dim=0))/(b.std(dim=0).clamp_min_(1e-3))
+        B, D = a.shape[0], a.shape[1]
+        cov = ((B**-0.5) * a.T) @ ((B**-0.5) * b)
+        diag = torch.diag(cov)
+        nondiag = cov.flatten()[1:].reshape(D-1,D+1)[:, :-1].flatten()
+        return diag, nondiag
+
+    def forward(self, z1: Tensor, z2: Tensor):
+
+        z1 = z1.flatten(1, -1)
+        z2 = z2.flatten(1, -1)
+
+        if self.world_size > 1:
+            with torch.no_grad():
+                z1_gathered = [torch.zeros_like(z1) for _ in range(self.world_size)]
+                z2_gathered = [torch.zeros_like(z2) for _ in range(self.world_size)]
+                torch.distributed.all_gather(z1_gathered, z1.detach())
+                torch.distributed.all_gather(z2_gathered, z2.detach())
+
+            z1_gathered[self.rank] = z1 # each process keep self gradient only
+            z2_gathered[self.rank] = z2 # keep self gradient only
+
+            # Concatenate all gathered tensors
+            z1_all = torch.cat(z1_gathered, dim=0)
+            z2_all = torch.cat(z2_gathered, dim=0)
+        else:
+            # If not distributed, use local tensors
+            z1_all = z1
+            z2_all = z2
+        
+        return self.covmat(z1_all, z2_all)
+
 def train_one_epoch_flowtok(
     args: argparse.Namespace,
     model: torch.nn.Module,
@@ -1325,6 +1368,8 @@ def train_one_epoch_flowtok(
     header = f"Epoch: [{epoch}]"
     logger.info(f"log dir: {args.log_dir}")
     start_time = time.perf_counter()
+
+    btloss = DistributedBarlowTwinsLoss()
 
     for step, data_dict in enumerate(metric_logger.log_every(data_loader, args.print_freq, header)):
         # calibrate 1 epoch = 1000 iterations regardless of batch size
@@ -1357,15 +1402,41 @@ def train_one_epoch_flowtok(
                 alpha_t = t
                 dot_alpha = torch.zeros_like(t)+1
 
-            z, pathz, y, haty, re_z = model(x, data_dict["label"], alpha_t, beta_t, checkpoint=True)
-            targets = x * 0.5 + 0.5
-            reconstructions = y * 0.5 + 0.5
+            z, z_nonoise, pathz, pathnoise, y, haty, re_z, velopred, noise_r, mask_r = model(x, label=data_dict["label"], alpha_t=alpha_t, beta_t=beta_t, checkpoint=True)
+            B = z_nonoise.shape[0]
 
-            loss_dict = {"diff_loss": (re_z - grad_leak(z, args.diff_leak)).square().mean()}
+            num_diff_img = int(args.diff_img_ratio*B)
+
+            targets = x * 0.5 + 0.5
+            targets = torch.concat((targets, targets[:num_diff_img]), dim=0)
+            reconstructions = torch.concat((y, haty[:num_diff_img]), dim=0) * 0.5 + 0.5
+
+            D_t = dot_alpha - dot_beta/beta_t * alpha_t
+            total_perturb_r = mask_r + (1-mask_r) * noise_r
+            denoise_ratio: torch.Tensor = 1 + (1 / (total_perturb_r).clamp_min(1e-2)) * (1 - total_perturb_r)
+            
+            D = z.flatten(1, -1).shape[1]
+            
+            byol_diag, byol_nondiag = btloss.forward(z_nonoise, z)
+
+            diffbyol_diag, diffbyol_nondiag = btloss.forward(z_nonoise, re_z)
+            
+            loss_dict = {
+                #"diff_loss": ((re_z - grad_leak(z_nonoise, args.diff_leak))*D_t.reshape(-1, 1, 1)).square().mean(),
+                #"denoise_loss": ((z - grad_leak(z_nonoise, args.denoise_leak))*denoise_ratio.reshape(-1, 1, 1)).square().mean(),
+                "diff_loss": ((velopred - grad_leak(z_nonoise-pathnoise, args.diff_leak))).square().mean(),
+                "byol_pos": (1-byol_diag).square().mean(),
+                "byol_neg": (byol_nondiag).square().mean(),
+                "diffbyol_pos": (1-diffbyol_diag).square().mean(),
+                "diffbyol_neg": (diffbyol_nondiag).square().mean()}
             ae_loss, tloss_dict = loss_fn(targets, reconstructions, None, epoch, "generator")
             loss_dict.update(tloss_dict)
             
             loss = ae_loss + args.diff_weight * loss_dict["diff_loss"]
+            # loss = loss + args.denoise_weight * loss_dict["denoise_loss"]
+            # loss = loss + args.cov_weight * (loss_dict["pos_covloss"]+(D**0.5) * loss_dict["neg_covloss"])
+            loss = loss + args.byol_weight * (loss_dict["byol_pos"] + 0.5 * (D**0.5) * loss_dict["byol_neg"])
+            loss = loss + args.diffbyol_weight * (loss_dict["diffbyol_pos"] + 0.5 * (D**0.5) * loss_dict["diffbyol_neg"])
 
             # Process loss dictionary
             autoencoder_logs = {}
@@ -1548,6 +1619,86 @@ def visualize_tokenizer(
             torchvision.utils.save_image(grid, outpath)
             logger.info(f"Saved visualization at {outpath}")
 
+        torch.distributed.barrier()
+        torch.cuda.empty_cache()
+
+        if use_ema and ema_model is not None:
+            ema_model.restore(model)
+
+
+@torch.inference_mode()
+def visualize_flowtok(
+    args: argparse.Namespace,
+    model: torch.nn.Module,
+    ema_model: torch.nn.Module | None,
+    data_dict: dict[str, Tensor],
+    epoch: int = 0,
+    split: str = "val",
+    use_emas: list[bool] = [True],
+):
+    world_size = dist.get_world_size()
+    if world_size <= 8:
+        n_vis = 128 // world_size
+    else:
+        n_vis = 16 // world_size
+    n_vis = max(n_vis, 1)
+    if "img" not in data_dict:
+        return
+    images = data_dict["img"][:n_vis].cuda()
+    labels = data_dict["label"][:n_vis].cuda()
+    model.eval()
+    for use_ema in use_emas:
+        if use_ema and ema_model is not None:
+            ema_model.store(model)
+            ema_model.copy_to(model)
+        logger.info(f"Autoencoding images with ema={use_ema}, n_imgs={len(images)}")
+        reconstructed_images = model.generate(labels)
+        reconstructed_images = dist.concat_all_gather(reconstructed_images).cpu()
+        original_images = images * 0.5 + 0.5
+        original_images = dist.concat_all_gather(original_images).cpu()
+        # interleave original and reconstructed images
+        if dist.is_main_process():
+            to_zip = [original_images]
+            to_zip.append(reconstructed_images)
+            interleaved_images = torch.cat(
+                [torch.stack(tensors, dim=0) for tensors in zip(*to_zip)],
+                dim=0,
+            ).view(-1, *original_images.shape[1:])
+            row_mult = 1 if len(to_zip) >= 8 else 4
+            grid = torchvision.utils.make_grid(
+                interleaved_images, nrow=len(to_zip) * row_mult, padding=8, pad_value=1
+            )
+            outpath = os.path.join(args.vis_dir, f"flowtok_gen_ep{epoch:04d}_ema={use_ema}_{split}.jpg")
+            torchvision.utils.save_image(grid, outpath)
+            logger.info(f"Saved visualization at {outpath}")
+        '''
+        tokens = model.tokenize(images, no_reshape=True)
+        z = torch.randn_like(tokens)
+        STEP = 20
+        for step in range(1, STEP + 1):
+            alpha_t_1 = (step-1)/STEP
+            alpha_t = (step)/STEP
+            reconstructed_images, re_z = model.sample_one_step(z, labels, torch.zeros_like(labels, dtype=torch.float) + alpha_t_1)
+            z = re_z #z + ((alpha_t - alpha_t_1)/(1-alpha_t_1))*(re_z - z)
+            reconstructed_images = dist.concat_all_gather(reconstructed_images).cpu()
+            original_images = images * 0.5 + 0.5
+            original_images = dist.concat_all_gather(original_images).cpu()
+            # interleave original and reconstructed images
+            if dist.is_main_process():
+                to_zip = [original_images]
+                to_zip.append(reconstructed_images)
+                interleaved_images = torch.cat(
+                    [torch.stack(tensors, dim=0) for tensors in zip(*to_zip)],
+                    dim=0,
+                ).view(-1, *original_images.shape[1:])
+                row_mult = 1 if len(to_zip) >= 8 else 4
+                grid = torchvision.utils.make_grid(
+                    interleaved_images, nrow=len(to_zip) * row_mult, padding=8, pad_value=1
+                )
+                outpath = os.path.join(args.vis_dir, f"flowtok_gen_ep{epoch:04d}_ema={use_ema}_{split}_{step}.jpg")
+                torchvision.utils.save_image(grid, outpath)
+                logger.info(f"Saved visualization at {outpath}")
+        '''
         torch.distributed.barrier()
         torch.cuda.empty_cache()
 
@@ -2218,7 +2369,6 @@ def precompute_encoding(
         for key in ["img", "img_aug"]:
             images = data_dict[key].to(device)
             
-
             # reconstruct images as float tensors in [0,1], shape [B, C, H, W]
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 postorier = model.encode_into_posteriors(images)
@@ -2248,3 +2398,75 @@ def precompute_encoding(
 
     torch.cuda.empty_cache()
     return mean, std, y
+
+
+from models.detok import DeTok
+@torch.inference_mode()
+def precompute_encoding_flowtok(
+    args: argparse.Namespace,
+    model: DeTok,#torch.nn.Module,
+    ema_model: torch.nn.Module,
+    dataloader_train: torch.utils.data.DataLoader,
+    epoch: int = 0,
+    wandb_logger: WandbLogger | None = None,
+    use_ema: bool = True,
+):
+    """
+    Evaluates the tokenizer (or the reconstruction capability of the model) by:
+      1. Reconstructing images
+      2. Computing PSNR in PyTorch
+      3. Saving reconstructed images as PNG
+      4. Gathering and logging metrics (PSNR, FID, IS, etc.)
+    """
+    model.eval()
+
+    per_gpu_bsz = args.eval_bsz
+    n_batches = len(dataloader_train)
+    device = torch.device("cuda")
+
+    torch.cuda.empty_cache()
+
+    samples_per_gpu = per_gpu_bsz * n_batches
+
+    if use_ema:
+        logger.info("Using EMA model for evaluation.")
+        ema_model.store(model)
+        ema_model.copy_to(model)
+
+
+    ids = []
+    means = []
+    stds = []
+    ys = []
+    for cur_idx, data_dict in tqdm(
+        enumerate(dataloader_train), total=n_batches, 
+    ):
+        tmeans = []
+        tstds = []
+        label = data_dict["label"]
+        for key in ["img", "img_aug"]:
+            images = data_dict[key].to(device)
+            
+            # reconstruct images as float tensors in [0,1], shape [B, C, H, W]
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                mean = model.tokenize(images)
+            tmeans.append(mean)
+        # count how many images we've processed so far
+        mean = torch.stack(tmeans, dim=1)
+        means.append(mean.cpu())
+        ys.append(label)
+        torch.cuda.empty_cache()
+
+    mean = torch.concat(means, dim=0)
+    y = torch.concat(ys, dim=0)
+    # --------------------------------------------------------------
+    # Synchronize across processes before collecting final metrics
+    # --------------------------------------------------------------
+
+    # Restore EMA parameters
+    if use_ema:
+        ema_model.restore(model)
+
+
+    torch.cuda.empty_cache()
+    return mean, y

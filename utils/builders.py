@@ -235,6 +235,16 @@ def create_generation_model(args):
                 mask_ratio=0.0,
                 use_znorm=args.use_znorm
             )
+        elif args.tokenizer in models.FlowTok_models:
+            tokenizer = models.FlowTok_models[args.tokenizer](
+                img_size=args.img_size,
+                patch_size=args.tokenizer_patch_size,
+                token_channels=args.token_channels,
+                mask_ratio=0.,
+                noise_ratio=0.,
+                use_znorm=args.use_znorm,
+                extra_tokens=args.extra_tokens,
+            )
         else:
             raise ValueError(f"Unsupported tokenizer {args.tokenizer}")
         if args.load_tokenizer_from is not None:
@@ -464,7 +474,8 @@ def create_reconstruction_model(args):
             token_channels=args.token_channels,
             mask_ratio=args.mask_ratio,
             noise_ratio=args.noise_ratio,
-            use_znorm=args.use_znorm
+            use_znorm=args.use_znorm,
+            extra_tokens=args.extra_tokens,
         )
         cloned_model = models.FlowTok_models[args.model](
             img_size=args.img_size,
@@ -472,7 +483,8 @@ def create_reconstruction_model(args):
             token_channels=args.token_channels,
             mask_ratio=args.mask_ratio,
             noise_ratio=args.noise_ratio,
-            use_znorm=args.use_znorm
+            use_znorm=args.use_znorm,
+            extra_tokens=args.extra_tokens,
         )
     else:
         raise ValueError(f"Unsupported model {args.model}")
@@ -496,6 +508,9 @@ def create_optimizer_and_scaler(args, model, print_trainable_params=False):
         p.ndim < 2 or any(keyword in name for keyword in 
         ["ln", "bias", "embedding", "norm", "gamma", "embed", "token", "diffloss"])
     )
+
+    if args.allwd:
+        exclude = lambda name, p: False
 
     named_parameters = list(model.named_parameters())
     no_decay_list = [p for n, p in named_parameters if exclude(n, p) and p.requires_grad]

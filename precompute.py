@@ -19,7 +19,7 @@ from utils.builders import (
     create_precompute_dataloader
 )
 from utils.misc import ckpt_resume, save_checkpoint
-from utils.train_utils import precompute_encoding
+from utils.train_utils import precompute_encoding_flowtok
 
 # performance optimizations
 torch.backends.cuda.matmul.allow_tf32 = True
@@ -48,13 +48,12 @@ def main(args: argparse.Namespace) -> int:
     )
 
 
-    mean, std, y = precompute_encoding(args, model, ema_model, data_loader_precompute, 0, None, use_ema=True)
+    mean, y = precompute_encoding_flowtok(args, model, ema_model, data_loader_precompute, 0, None, use_ema=True)
 
     from safetensors.torch import save_file
 
     tensors = {
         "mean": mean,
-        "std": std,
         "y": y
     }
     save_file(tensors, f"precompute_latent/{args.model}.{args.exp_name}.precompute.safetensors")
@@ -72,10 +71,12 @@ def get_args_parser():
     parser.add_argument("--model", default="detok_BB", type=str)
     parser.add_argument("--use_znorm", action="store_true")
     parser.add_argument("--token_channels", default=16, type=int)
+    parser.add_argument("--extra_tokens", default=1, type=int)
     parser.add_argument("--img_size", default=256, type=int)
     parser.add_argument("--patch_size", default=16, type=int)
 
     parser.add_argument("--mask_ratio", default=0.0, type=float)
+    parser.add_argument("--noise_ratio", default=0.0, type=float)
     parser.add_argument("--gamma", default=0.0, type=float, help="noise standard deviation for training")
     parser.add_argument("--use_additive_noise", action="store_true")
 

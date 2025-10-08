@@ -189,10 +189,10 @@ class PrecomputedDataset:
         to_return = {}
        
         mean = self.file.get_slice("mean")[index, should_flip]
-        std = self.file.get_slice("std")[index, should_flip]
+        # std = self.file.get_slice("std")[index, should_flip]
         y = self.file.get_slice("y")[index]
         
-        to_return = {"img": mean + std * torch.randn_like(std)}
+        to_return = {"img": mean}# + std * torch.randn_like(std)}
 
         to_return["index"] = index
         to_return["label"] = y

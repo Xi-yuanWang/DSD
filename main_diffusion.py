@@ -202,6 +202,7 @@ def get_args_parser():
     parser.add_argument("--use_znorm", action="store_true")
     parser.add_argument("--no_prenorm", action="store_true")
     parser.add_argument("--token_channels", default=16, type=int)
+    parser.add_argument("--extra_tokens", default=1, type=int)
     parser.add_argument("--tokenizer_patch_size", default=16, type=int)
     parser.add_argument("--use_ema_tokenizer", action="store_true")
 
@@ -246,6 +247,7 @@ def get_args_parser():
     parser.add_argument("--warmup_rate", type=float, default=0.25, help="warmup_ep = warmup_rate * total_ep")
     parser.add_argument("--ema_rate", default=0.9999, type=float)
     parser.add_argument("--weight_decay", type=float, default=0.02)
+    parser.add_argument("--allwd", action="store_true")
     parser.add_argument("--grad_clip", type=float, default=3.0)
     parser.add_argument("--grad_checkpointing", action="store_true")
     parser.add_argument("--beta1", type=float, default=0.9)
