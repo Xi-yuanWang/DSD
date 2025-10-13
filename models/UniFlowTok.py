@@ -1,0 +1,649 @@
+import logging
+import random
+from functools import partial
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from einops import rearrange
+from einops.layers.torch import Rearrange
+from torch import Tensor
+import torch.utils.checkpoint
+
+from models.model_utils import SIZE_DICT
+
+from .autoencoder import DiagonalGaussianDistribution
+
+logger = logging.getLogger("FlowTok")
+
+
+# ================================
+# Utility Functions
+# ================================
+
+def _to_tensor(x):
+    return x.clone().detach() if isinstance(x, torch.Tensor) else torch.tensor(x)
+
+def rotate_half(x: Tensor) -> Tensor:
+    """rotate half of the input tensor for rotary position embedding."""
+    x = rearrange(x, "... (d r) -> ... d r", r=2)
+    x1, x2 = x.unbind(dim=-1)
+    x = torch.stack((-x2, x1), dim=-1)
+    return rearrange(x, "... d r -> ... (d r)")
+
+
+def apply_rotary_emb(x: Tensor, freqs_cis: Tensor) -> Tensor:
+    """apply rotary position embedding to input tensor."""
+    freqs_cos, freqs_sin = freqs_cis.unsqueeze(1).chunk(2, dim=-1)
+    return x * freqs_cos + rotate_half(x) * freqs_sin
+
+
+def get_rope_tensor(
+    dim: int, seq_h: int, seq_w: int, max_freq: float = 7.0, min_freq: float = 7e-4, extra_token: int=0
+) -> Tensor:
+    """generate rotary position embedding tensor for 2D sequences."""
+    freqs_1d = max_freq * (max_freq / min_freq) ** torch.linspace(0, -1, dim // 4)
+    freqs_1d = torch.cat([freqs_1d, freqs_1d])
+    freqs_2d = torch.zeros(2, dim)
+    freqs_2d[0, : dim // 2] = freqs_1d
+    freqs_2d[1, -dim // 2 :] = freqs_1d
+    freqs_2d = freqs_2d * 2 * torch.pi
+    coord_x = torch.linspace(0, 1, seq_h)
+    coord_y = torch.linspace(0, 1, seq_w)
+    coords_all = torch.cartesian_prod(coord_x, coord_y)
+    if extra_token > 0:
+        extra_h = int(extra_token**0.5 + 0.01)
+        extra_w = extra_token // extra_h
+        extra_x = torch.linspace(1/(extra_h + 1), extra_h/(extra_h+1), extra_h)
+        extra_y = torch.linspace(1/(extra_w + 1), extra_w/(extra_w+1), extra_w)
+        extra_all = torch.cartesian_prod(extra_x, extra_y)
+        coords_all = torch.concat((coords_all, extra_all), dim=0)
+    angle = coords_all @ freqs_2d
+    rope_tensor = torch.cat([angle.cos(), angle.sin()], dim=-1)
+    return rope_tensor
+
+
+# ================================
+# Neural Network Components
+# ================================
+
+class AlignCrop(nn.Module):
+    def __init__(self, tar_size: int):
+        super().__init__()
+        self.tar_size = tar_size
+    
+    def forward(self, x):
+        return x[:, :, :self.tar_size]
+
+
+class SwiGLUFFN(nn.Module):
+    """Swish-Gated Linear Unit Feed-Forward Network."""
+
+    def __init__(self, in_features: int, hidden_features: int = None, out_features: int = None):
+        super().__init__()
+        out_features = out_features or in_features
+        hidden_features = hidden_features or in_features
+        self.w12 = nn.Linear(in_features, 2 * hidden_features)
+        self.w3 = nn.Linear(hidden_features, out_features)
+
+    def forward(self, x: Tensor) -> Tensor:
+        x1, x2 = self.w12(x).chunk(2, dim=-1)
+        return self.w3(F.silu(x1) * x2)
+
+
+class Attention(nn.Module):
+    """multi-head attention with rotary position embedding."""
+
+    def __init__(self, dim: int, num_heads: int = 8) -> None:
+        super().__init__()
+        assert dim % num_heads == 0, f"dim % num_heads !=0, got {dim} and {num_heads}"
+        self.head_dim = dim // num_heads
+        self.num_heads = num_heads
+        self.qkv = nn.Linear(dim, dim * 3)
+        self.proj = nn.Linear(dim, dim)
+
+    def forward(self, x: Tensor, rope: Tensor) -> Tensor:
+        bsz, n_ctx, ch = x.shape
+        qkv = self.qkv(x)
+        q, k, v = rearrange(qkv, "b n (qkv h d) -> qkv b h n d", qkv=3, h=self.num_heads).unbind(0)
+        q, k = apply_rotary_emb(q, rope), apply_rotary_emb(k, rope)
+        x = F.scaled_dot_product_attention(q, k, v)
+        return self.proj(x.transpose(1, 2).reshape(bsz, n_ctx, ch))
+
+
+class Block(nn.Module):
+    """transformer block with attention and feed-forward layers."""
+
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        mlp_ratio: float = 4.0,
+        norm_layer=partial(nn.RMSNorm, eps=1e-6),
+    ) -> None:
+        super().__init__()
+        self.norm1, self.norm2 = norm_layer(dim), norm_layer(dim)
+        self.attn = Attention(dim, num_heads)
+        self.mlp = SwiGLUFFN(dim, int(2 / 3 * dim * mlp_ratio))
+
+    @torch.compile
+    def forward(self, x: Tensor, rope: Tensor = None) -> Tensor:
+        x = x + self.attn(self.norm1(x), rope=rope)
+        x = x + self.mlp(self.norm2(x))
+        return x
+
+@torch.compile
+def btloss(x: Tensor, y: Tensor):
+    EPS = 1e-5
+    x = x.flatten(0, -2)
+    y = y.flatten(0, -2)
+    x = (x - x.mean(dim=0))/(x.std(dim=0) + EPS)
+    y = (y - y.mean(dim=0))/(y.std(dim=0) + EPS)
+    B, D = x.shape[0], x.shape[1]
+    cov = ((B**-0.5) * x.T) @ ((B**-0.5) * y)
+    diagcov = torch.diagonal(cov)
+    nondiagcov = cov.flatten()[1:].reshape(D-1, D+1)[:, :-1]
+    return (1-diagcov).square().mean() + 0.5 * (D**0.5) * (nondiagcov.square().mean())
+
+# ================================
+# Encoder and Decoder
+# ================================
+
+
+class UniTok(nn.Module):
+    """vision Transformer encoder with masked autoencoding capability."""
+
+    def __init__(
+        self,
+        img_size: int = 256,
+        patch_size: int = 16,
+        model_size: str = "base",
+        num_class: int = 1000,
+        token_channels: int = 16,
+        extra_tokens: int = 8,
+        m_align: float = 0.,
+        align_width: bool=768,
+        align_layers: int=4,
+        align_startlayer: int = 0,
+        head_layers: int = 1,
+    ) -> None:
+        super().__init__()
+        self.align_startlayer = align_startlayer
+        self.align_layers = align_layers
+        self.m_align = m_align
+        self.img_size = img_size
+        self.patch_size = patch_size
+        self.grid_size = self.img_size // self.patch_size
+        self.seq_len = self.grid_size**2
+        self.model_size = model_size
+        self.token_channels = token_channels
+        self.num_class = num_class
+
+        size_dict = SIZE_DICT[self.model_size]
+        num_layers, num_heads, width = size_dict["layers"], size_dict["heads"], size_dict["width"]
+        self.width = width
+
+        self.extra_tokens = extra_tokens
+        self.extra_token_emb = nn.Parameter(torch.zeros(extra_tokens, width), requires_grad=True) #zero init is better
+        self.mask_emb = nn.Parameter(torch.zeros(1, width), requires_grad=True)
+        self.encode_emb = nn.Parameter(torch.zeros(1, width), requires_grad=True)
+        self.decode_emb = nn.Parameter(torch.zeros(1, width), requires_grad=True)
+        self.time_emb = nn.Linear(1, width)
+        self.label_emb = nn.Embedding(num_class + 1, width)
+        nn.init.zeros_(self.label_emb.weight)
+        nn.init.zeros_(self.time_emb.weight)
+        nn.init.zeros_(self.time_emb.bias)
+
+        # patch embedding layer
+        self.patch_embed = nn.Sequential(
+            nn.Conv2d(3, width, self.patch_size, self.patch_size, bias=False),
+            Rearrange("b c h w -> b (h w) c", h=self.grid_size, w=self.grid_size),
+        )
+        #!!! is unknown
+        self.latent_embed = nn.Sequential(nn.Linear(self.token_channels, width))
+
+        # learnable embeddings
+        # scale = width**-0.5
+        # self.positional_embedding = nn.Parameter(scale * torch.randn(1, self.seq_len, width))
+
+        # transformer layers
+        self.ln_pre = nn.LayerNorm(width, elementwise_affine=False)
+        self.transformer = nn.ModuleList([Block(dim=width, num_heads=num_heads, norm_layer=partial(nn.LayerNorm, elementwise_affine=False)) for _ in range(num_layers - 3 * head_layers)])
+        self.align_heads = nn.ModuleList([nn.Linear(width, align_width, bias=False) if align_width != width else nn.Identity() for _ in range(align_layers)])
+        self.ln_post = nn.LayerNorm(width, elementwise_affine=False)
+        # output layers
+        self.encoder_transformer = nn.ModuleList([Block(dim=width, num_heads=num_heads, norm_layer=partial(nn.LayerNorm, elementwise_affine=False)) for _ in range(head_layers)])
+        
+        self.latent_head = nn.Sequential(nn.Linear(width, self.token_channels), nn.LayerNorm(self.token_channels, elementwise_affine=False))
+
+        self.diffusion_transformer = nn.ModuleList([Block(dim=width, num_heads=num_heads, norm_layer=partial(nn.LayerNorm, elementwise_affine=False)) for _ in range(head_layers)])
+        self.diffusion_head = nn.Linear(width, self.token_channels)
+        nn.init.zeros_(self.diffusion_head.weight)
+        nn.init.zeros_(self.diffusion_head.bias)
+
+        self.decoder_transformer = nn.ModuleList([Block(dim=width, num_heads=num_heads, norm_layer=partial(nn.LayerNorm, elementwise_affine=False)) for _ in range(head_layers)])
+
+        midratio = 3
+        self.img_head = nn.Sequential(
+            Rearrange("b (h w) c -> b c h w", h=self.grid_size, w=self.grid_size),
+            nn.Conv2d(width, midratio * self.patch_size * self.patch_size * 3, 1, padding=0),
+            nn.SiLU(inplace=True),
+            Rearrange("b (p1 p2 c) h w -> b c (h p1) (w p2)", p1=self.patch_size, p2=self.patch_size),
+            nn.Conv2d(midratio * 3, 3, 3, padding=1)
+        )
+        #nn.init.zeros_(self.img_head[-1].weight)
+        #nn.init.zeros_(self.img_head[-1].bias)
+        
+        # rotary position embedding
+        head_dim = self.transformer[0].attn.head_dim
+        rope_tensor = get_rope_tensor(head_dim, self.grid_size, self.grid_size, extra_token=extra_tokens).unsqueeze(0)
+        self.rope_tensor = nn.Buffer(rope_tensor, persistent=False)
+
+    def applynoise(self, img: Tensor, noise_ratio: float=0.):
+        if noise_ratio < 1e-5:
+            return img
+        B = img.shape[0]
+        noise_r = noise_ratio * torch.rand((B, 1, 1, 1), dtype=img.dtype, device=img.device)
+        x = noise_r * torch.randn_like(img) + (1-noise_r) * img
+        return x
+    
+    def applymask(self, x: Tensor, mask_ratio: float = 0.):
+        if mask_ratio < 1e-5:
+            return x
+        mask_r = mask_ratio * torch.rand((x.shape[0], 1), device=x.device)
+        mask = torch.rand((x.shape[0], self.seq_len), device=x.device) < mask_r
+        x = torch.where(mask.unsqueeze(-1), self.mask_emb.unsqueeze(0), x)
+        return x
+    
+    def random_label_flip(self, label: torch.Tensor, ratio: float=0.1):
+        mask = torch.rand_like(label, dtype=torch.float) < ratio
+        label = label.masked_fill(mask, self.num_class)
+        return label
+    
+    def modelforward(self, x, checkpoint: bool, z_align: Tensor=None):
+        rope = self.rope_tensor.expand(x.shape[0], -1, -1)
+        align_loss = 0
+        x = self.ln_pre(x)
+        for layer_idx, block in enumerate(self.transformer):
+            if checkpoint:
+                x = torch.utils.checkpoint.checkpoint(block, x, rope)
+            else:
+                x = block(x, rope)
+            if z_align is not None:
+                if self.align_startlayer<= layer_idx < self.align_layers + self.align_startlayer:
+                    align_loss = align_loss + btloss(self.align_heads[layer_idx - self.align_startlayer](x[:, :-self.extra_tokens]), z_align)
+        x = self.ln_post(x)
+        if z_align is not None:
+            return x, align_loss
+        return x, None
+    
+    def aux_modelforward(self, x, checkpoint: bool, B: int, z_align: Tensor=None):
+        rope = self.rope_tensor.expand(x.shape[0], -1, -1)
+        align_loss1, align_loss2 = 0, 0
+        x = self.ln_pre(x)
+        for layer_idx, block in enumerate(self.transformer):
+            if checkpoint:
+                x = torch.utils.checkpoint.checkpoint(block, x, rope)
+            else:
+                x = block(x, rope)
+            if z_align is not None:
+                if self.align_startlayer<= layer_idx < self.align_layers + self.align_startlayer:
+                    align_loss1 = align_loss1 + btloss(self.align_heads[layer_idx - self.align_startlayer](x[:B, :-self.extra_tokens]), z_align)
+                    align_loss2 = align_loss2 + btloss(self.align_heads[layer_idx - self.align_startlayer](x[B:, :-self.extra_tokens]), z_align)
+        x = self.ln_post(x)
+        if z_align is not None:
+            return x, (align_loss1, align_loss2)
+        return x, None
+
+    def head_modelforward(self, x: Tensor, checkpoint: bool, headtype: str="enc"):
+        '''
+        headtype: enc, dec, or dif
+        '''
+        rope = self.rope_tensor.expand(x.shape[0], -1, -1)
+        module = {"enc": self.encoder_transformer, "dec": self.decoder_transformer, "dif": self.diffusion_transformer}[headtype]
+        for layer_idx, block in enumerate(module):
+            if checkpoint:
+                x = torch.utils.checkpoint.checkpoint(block, x, rope)
+            else:
+                x = block(x, rope)
+        return x
+
+    def encoder_forward(self, x: Tensor, mask_ratio: float = 0., noise_ratio: float=0., checkpoint: bool=False, z_align: Tensor=None):
+        """forward pass through encoder."""
+        x = self.applynoise(x, noise_ratio)
+        x = self.patch_embed(x)
+        x = self.applymask(x, mask_ratio)
+        
+        etokens = self.extra_token_emb + self.encode_emb
+        x = torch.concat((x, etokens.expand(x.shape[0], -1, -1)), dim=1)
+
+        x = self.head_modelforward(x, checkpoint, "enc")
+        x, align_loss = self.modelforward(x, checkpoint, z_align)
+        x = x[:, :-self.extra_tokens]
+        return self.latent_head(x), align_loss
+
+    def encoder_auxforward(self, x: Tensor, x1: Tensor, mask_ratio: float = 0., noise_ratio: float=0., checkpoint: bool=False, z_align: Tensor=None):
+        """forward pass through encoder."""
+        B = x.shape[0]
+        x = self.applynoise(x, noise_ratio)
+        x = self.patch_embed(x)
+        x = self.applymask(x, mask_ratio)
+        x1 = self.patch_embed(x1)
+        x = torch.concat((x, x1), dim=0)
+        etokens = self.extra_token_emb + self.encode_emb
+        x = torch.concat((x, etokens.expand(x.shape[0], -1, -1)), dim=1)
+
+        x = self.head_modelforward(x, checkpoint, "enc")
+        x, align_loss = self.aux_modelforward(x, checkpoint, B, z_align)
+        x = x[:, :-self.extra_tokens]
+        ret = self.latent_head(x)
+        return (ret[:B], ret[B:]), align_loss
+
+    def decoder_forward(self, z: Tensor, checkpoint=False, z_align: Tensor=None) -> Tensor:
+        """forward pass through decoder."""
+        z = self.latent_embed(z)
+        etokens = self.extra_token_emb + self.decode_emb
+        z = torch.concat((z, etokens.expand(z.shape[0], -1, -1)), dim=1)
+        z, align_loss = self.modelforward(z, checkpoint, z_align)
+        z = self.head_modelforward(z, checkpoint, "dec")
+        z = z[:, :-self.extra_tokens]
+        return self.img_head(z), align_loss
+        
+    def decoder_auxforward(self, z: Tensor, z1: Tensor, checkpoint=False, z_align: Tensor=None) -> Tensor:
+        """forward pass through decoder."""
+        B = z.shape[0]
+        z = torch.concat((z, z1), dim=0)
+        z = self.latent_embed(z)
+        etokens = self.extra_token_emb + self.decode_emb
+        z = torch.concat((z, etokens.expand(z.shape[0], -1, -1)), dim=1)
+        z, align_loss = self.aux_modelforward(z, checkpoint, B, z_align)
+        z = self.head_modelforward(z, checkpoint, "dec")
+        z = z[:, :-self.extra_tokens]
+        ret = self.img_head(z)
+        return (ret[:B], ret[B:]), align_loss
+        
+    def flow_forward(self, z: Tensor, label: Tensor, t: Tensor, checkpoint=False, z_align: Tensor=None) -> Tensor:
+        """forward pass through decoder."""
+        z = self.latent_embed(z)
+        if self.training:
+            label = self.random_label_flip(label)
+        etokens = self.label_emb(label) + self.time_emb(t.reshape(-1, 1))
+        etokens = self.extra_token_emb + etokens.unsqueeze(-2)
+        z = torch.concat((z, etokens), dim=1)
+        z, align_loss = self.modelforward(z, checkpoint, z_align)
+        z = self.head_modelforward(z, checkpoint, "dif")
+        z = z[:, :-self.extra_tokens]
+        if z_align is not None:
+            return self.diffusion_head(z), align_loss
+        return self.diffusion_head(z), None
+
+# ================================
+# Main FlowTok Model
+# ================================
+
+from transport import Sampler, create_transport
+
+class FlowTok(nn.Module):
+    """
+    l-FlowTok: latent denoising makes good visual tokenizers.
+    """
+
+    _logged = False
+
+    def __init__(
+        self,
+        img_size: int = 256,
+        patch_size: int = 16,
+        vit_enc_model_size: str = "small",
+        vit_dec_model_size: str = "base",
+        token_channels: int = 16,
+        mask_ratio: float=0.7,
+        noise_ratio: float=0.5,
+        extra_tokens: int=8,
+        m_align: float=0.,
+        align_width: int=768,
+        align_layers: int=6,
+        args = None
+    ) -> None:
+        super().__init__()
+        self.mask_ratio = mask_ratio
+        self.noise_ratio = noise_ratio
+        # initialize encoder and decoder
+        self.unitok = UniTok(
+            img_size=img_size,
+            patch_size=patch_size,
+            model_size=vit_enc_model_size,
+            token_channels=token_channels,
+            extra_tokens=extra_tokens,
+            m_align=m_align,
+            align_width=align_width,
+            align_layers=align_layers,
+            align_startlayer=args.align_startlayer,
+            head_layers=args.head_layer
+        )
+
+        # model configuration
+        self.seq_h = img_size // patch_size
+        self.width = SIZE_DICT[vit_enc_model_size]["width"]
+
+        # setup to-posteriors function
+        self.to_posteriors = partial(DiagonalGaussianDistribution, channel_dim=-1)
+
+        params_M = sum(p.numel() for p in self.parameters() if p.requires_grad) / 1e6
+        logger.info(f"[FlowTok] params: {params_M:.2f}M")
+
+        self.transport = create_transport(use_cosine_loss=True, use_lognorm=False)
+        self.sampler = Sampler(self.transport)
+        self.sample_fn = self.sampler.sample_ode(
+            sampling_method="euler",
+            num_steps=int(250),
+            timestep_shift=0.3,
+        )
+        self.align_width = align_width
+        self.z_alignnorm = nn.Identity() # nn.SyncBatchNorm(align_width, momentum=0.1, affine=False)
+        self.z_alignhead = nn.Linear(align_width, align_width, bias=False)
+
+    def freeze_everything_but_decoder(self) -> None:
+        """freeze all parameters except the decoder, used for decoder fine-tuning"""
+        for param in self.parameters():
+            param.requires_grad_(False)
+
+        module_recover = [
+            self.unitok.img_head, 
+            self.unitok.decoder_transformer, 
+            self.unitok.diffusion_head, 
+            self.unitok.diffusion_transformer,
+            self.unitok.latent_embed,
+            self.unitok.decode_emb,
+            self.unitok.time_emb,
+            self.unitok.label_emb]
+
+        for m in module_recover:
+            for param in m.parameters():
+                param.requires_grad_(True)
+
+        params_M = sum(p.numel() for p in self.parameters() if p.requires_grad) / 1e6
+        logger.info(f"[FlowTok] trainable params: {params_M:.2f}M (after freezing all but decoder)")
+
+
+    @torch.inference_mode()
+    def generate(self, labels):
+        """generate samples using the model."""
+        device = labels.device
+        n_samples = labels.shape[0]
+        z = torch.randn(n_samples, 256, self.unitok.token_channels)
+        z = z.to(device)
+
+        model_kwargs = dict(y=labels)
+        model_fn = self.velocity
+
+        # generate samples
+        samples = self.sample_fn(z, model_fn, **model_kwargs)[-1]
+        img, align_loss = self.unitok.decoder_forward(samples)
+        return torch.clamp(img * 0.5 + 0.5, 0.0, 1.0)
+
+    def pathaug(self, x):
+        B = x.shape[0]
+        ratio = torch.rand((B, 1, 1), device=x.device, dtype=x.dtype)
+        # ratio = torch.sigmoid(torch.randn((B, 1, 1), device=x.device, dtype=x.dtype))
+        noise = torch.randn_like(x)
+        x = ratio * x + (1-ratio) * noise
+        return x
+
+    def forward_noperturb(self, x: Tensor, label: Tensor, z_align: Tensor, checkpoint: bool=False):
+        B = x.shape[0]
+        if z_align is not None:
+            z_align = self.z_alignnorm(self.z_alignhead(z_align).flatten(0, -2)).unflatten(0, (B, -1))
+        z, align_loss1 = self.unitok.encoder_forward(x, mask_ratio=0.0, noise_ratio=0.0, checkpoint=checkpoint, z_align=z_align)
+
+        y, align_loss2 = self.unitok.decoder_forward(
+            self.pathaug(z),
+            checkpoint=checkpoint,
+            z_align=z_align)
+        
+        t, pathnoise, _ = self.transport.sample(z)
+        t = t.to(z)
+        alpha_t = t 
+        beta_t = 1 - t
+        pathz = alpha_t.reshape(-1, 1, 1) * z + beta_t.reshape(-1, 1, 1) * pathnoise
+        velopred, align_loss3 = self.unitok.flow_forward(pathz, label, t, checkpoint, z_align)
+        
+        return z, pathz, pathnoise, y, velopred, (align_loss1, align_loss2, align_loss3)
+    
+    def forward_separate(self, x: Tensor, label: Tensor, z_align: Tensor, checkpoint: bool=False):
+        """forward pass through the entire model."""
+        '''
+        assert x.shape == x_aug.shape
+        '''
+        B = x.shape[0]
+
+        (z, z_nonoise), (align_loss1, align_loss1_2) = self.unitok.encoder_auxforward(x, x, mask_ratio=self.mask_ratio, noise_ratio=self.noise_ratio, checkpoint=checkpoint, z_align=z_align)
+        (y, y_nonoise), (align_loss2, align_loss2_2) = self.unitok.decoder_auxforward(self.pathaug(z), z_nonoise, checkpoint=checkpoint, z_align=z_align)
+        t, pathnoise, _ = self.transport.sample(z_nonoise)
+        t = t.to(z_nonoise)
+        alpha_t = t 
+        beta_t = 1 - t
+        pathz = alpha_t.reshape(-1, 1, 1) * z_nonoise + beta_t.reshape(-1, 1, 1) * pathnoise
+        velopred, align_loss3 = self.unitok.flow_forward(pathz, label, t, checkpoint, z_align)
+        
+        return (z, z_nonoise), pathz, pathnoise, (y, y_nonoise), velopred, ((align_loss1, align_loss1_2), (align_loss2, align_loss2_2), align_loss3)
+
+
+    @torch.compile
+    def forward(self, x: Tensor, label: Tensor, z_align: Tensor, checkpoint: bool=False, no_perturb: bool=False, separate: bool=False):
+        """forward pass through the entire model."""
+        '''
+        assert x.shape == x_aug.shape
+        '''
+        B = x.shape[0]
+
+        if no_perturb:
+            return self.forward_noperturb(x, label, z_align, checkpoint)
+
+        if separate:
+            return self.forward_separate(x, label, z_align, checkpoint)
+
+        (z, z_nonoise), (align_loss1, align_loss1_1) = self.unitok.encoder_auxforward(x, x, mask_ratio=self.mask_ratio, noise_ratio=self.noise_ratio, checkpoint=checkpoint, z_align=z_align)
+        y, align_loss2 = self.unitok.decoder_forward(self.pathaug(z), checkpoint=checkpoint, z_align=z_align)
+        
+        t, pathnoise, _ = self.transport.sample(z_nonoise)
+        t = t.to(z_nonoise)
+        alpha_t = t 
+        beta_t = 1 - t
+        pathz = alpha_t.reshape(-1, 1, 1) * z_nonoise + beta_t.reshape(-1, 1, 1) * pathnoise
+        velopred, align_loss3 = self.unitok.flow_forward(pathz, label, t, checkpoint, z_align)
+        
+        return (z, z_nonoise), pathz, pathnoise, y, velopred, (align_loss1, align_loss2, align_loss3)
+    
+    def velocity(self, x, t, y):
+        velo = self.unitok.flow_forward(x, y, t)[0]
+        return velo
+    
+    def tokenize(self, x: Tensor, no_reshape: bool=False) -> Tensor:
+        """tokenize input image and normalize the latent tokens."""
+        z, align_loss = self.unitok.encoder_forward(x, 0., 0.)
+        if no_reshape:
+            return z
+        return rearrange(z, "b (h w) c -> b c h w", h=self.seq_h)
+
+    def detokenize(self, z: Tensor) -> Tensor:
+        """detokenize latent representation back to image."""
+        z = rearrange(z, "b c h w -> b (h w) c")
+        decoded_images, align_loss = self.unitok.decoder_forward(z)
+        return torch.clamp(decoded_images * 0.5 + 0.5, 0.0, 1.0)
+
+    @torch.inference_mode()
+    def reconstruct(self, x: Tensor) -> Tensor:
+        """reconstruct input image."""
+        return self.detokenize(self.tokenize(x))
+
+
+# ================================
+# Model Factory Functions
+# ================================
+
+
+def FlowTok_SS(**kwargs) -> FlowTok:
+    return FlowTok(vit_enc_model_size="small", vit_dec_model_size="small", align_width=384, **kwargs)
+
+def FlowTok_SpSp(**kwargs) -> FlowTok:
+    return FlowTok(vit_enc_model_size="smallplus", vit_dec_model_size="smallplus", align_width=384, **kwargs)
+
+def FlowTok_MM(**kwargs) -> FlowTok:
+    return FlowTok(vit_enc_model_size="middle", vit_dec_model_size="middle", align_width=384, **kwargs)
+
+def FlowTok_SB(**kwargs) -> FlowTok:
+    return FlowTok(vit_enc_model_size="small", vit_dec_model_size="base", **kwargs)
+
+
+def FlowTok_SL(**kwargs) -> FlowTok:
+    return FlowTok(vit_enc_model_size="small", vit_dec_model_size="large", **kwargs)
+
+
+def FlowTok_BS(**kwargs) -> FlowTok:
+    return FlowTok(vit_enc_model_size="base", vit_dec_model_size="small", align_width=384, **kwargs)
+
+
+def FlowTok_BB(**kwargs) -> FlowTok:
+    return FlowTok(vit_enc_model_size="base", vit_dec_model_size="base", align_width=384, **kwargs)
+
+
+def FlowTok_BL(**kwargs) -> FlowTok:
+    return FlowTok(vit_enc_model_size="base", vit_dec_model_size="large", **kwargs)
+
+
+def FlowTok_LS(**kwargs) -> FlowTok:
+    return FlowTok(vit_enc_model_size="large", vit_dec_model_size="small", **kwargs)
+
+
+def FlowTok_LB(**kwargs) -> FlowTok:
+    return FlowTok(vit_enc_model_size="large", vit_dec_model_size="base", **kwargs)
+
+
+def FlowTok_LL(**kwargs) -> FlowTok:
+    return FlowTok(vit_enc_model_size="large", vit_dec_model_size="large", **kwargs)
+
+
+def FlowTok_XLXL(**kwargs) -> FlowTok:
+    return FlowTok(vit_enc_model_size="xl", vit_dec_model_size="xl", **kwargs)
+
+
+# ================================
+# Model Registry
+# ================================
+
+FlowTok_models = {
+    "FlowTok_SpSp": FlowTok_SpSp,
+    "FlowTok_SS": FlowTok_SS,
+    "FlowTok_SB": FlowTok_SB,
+    "FlowTok_SL": FlowTok_SL,
+    "FlowTok_MM": FlowTok_MM,
+    "FlowTok_BS": FlowTok_BS,
+    "FlowTok_BB": FlowTok_BB,
+    "FlowTok_BL": FlowTok_BL,
+    "FlowTok_LS": FlowTok_LS,
+    "FlowTok_LB": FlowTok_LB,
+    "FlowTok_LL": FlowTok_LL,
+    "FlowTok_XLXL": FlowTok_XLXL,
+}

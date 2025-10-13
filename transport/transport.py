@@ -3,7 +3,7 @@ Reference: https://github.com/hustvl/LightningDiT/blob/main/transport/transport.
 """
 
 import enum
-
+import torch
 import numpy as np
 import torch as th
 from scipy.stats import norm
@@ -121,6 +121,7 @@ class Transport:
 
         return t0, t1
 
+    @torch.compiler.disable
     def sample_logit_normal(self, mu, sigma, size=1):
         # Generate samples from the normal distribution
         samples = norm.rvs(loc=mu, scale=sigma, size=size)

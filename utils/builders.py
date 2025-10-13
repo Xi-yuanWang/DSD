@@ -242,8 +242,10 @@ def create_generation_model(args):
                 token_channels=args.token_channels,
                 mask_ratio=0.,
                 noise_ratio=0.,
-                use_znorm=args.use_znorm,
                 extra_tokens=args.extra_tokens,
+                m_align=args.m_align,
+                align_layers=args.align_layers,
+                args=args
             )
         else:
             raise ValueError(f"Unsupported tokenizer {args.tokenizer}")
@@ -474,8 +476,10 @@ def create_reconstruction_model(args):
             token_channels=args.token_channels,
             mask_ratio=args.mask_ratio,
             noise_ratio=args.noise_ratio,
-            use_znorm=args.use_znorm,
             extra_tokens=args.extra_tokens,
+            m_align=args.m_align,
+            align_layers=args.align_layers,
+            args=args
         )
         cloned_model = models.FlowTok_models[args.model](
             img_size=args.img_size,
@@ -483,8 +487,10 @@ def create_reconstruction_model(args):
             token_channels=args.token_channels,
             mask_ratio=args.mask_ratio,
             noise_ratio=args.noise_ratio,
-            use_znorm=args.use_znorm,
             extra_tokens=args.extra_tokens,
+            m_align=args.m_align,
+            align_layers=args.align_layers,
+            args=args
         )
     else:
         raise ValueError(f"Unsupported model {args.model}")

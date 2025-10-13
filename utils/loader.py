@@ -147,8 +147,12 @@ class ListDataset:
                 
             img = self.transform(img)
             if isinstance(img, tuple):
-                to_return["img"] = img[0]
-                to_return["img_aug"] = img[1]
+                if should_flip:
+                    to_return["img"] = img[0].flip(dims=[2])
+                    to_return["img_aug"] = img[1].flip(dims=[2])
+                else:
+                    to_return["img"] = img[0]
+                    to_return["img_aug"] = img[1]
             else:
                 if should_flip:
                     img = img.flip(dims=[2])

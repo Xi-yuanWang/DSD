@@ -2,6 +2,7 @@
 hf download facebook/dinov2-base --local-dir ./dinov2-base
 
 hf download --token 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 facebook/dinov3-vitb16-pretrain-lvd1689m --local-dir ./dinov3-vitb16-pretrain-lvd1689m
+hf download --token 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 facebook/dinov3-vits16plus-pretrain-lvd1689m --local-dir ./dinov3-vits16plus-pretrain-lvd1689m
 One also adds a [CLS] token to the beginning of a sequence to use it for classification tasks. One also adds absolute position embeddings before feeding the sequence to the layers of the Transformer encoder.
 '''
 from transformers import pipeline
@@ -33,7 +34,7 @@ def make_transform(resize_size: int = 256):
 url = "/data/imagenet/train/n10565667/n10565667_10033.JPEG"
 image = load_image(url)
 
-pretrained_model_name = "./dinov3-vitb16-pretrain-lvd1689m"
+pretrained_model_name = "./dinov3-vits16plus-pretrain-lvd1689m"
 processor = AutoImageProcessor.from_pretrained(pretrained_model_name)
 model = AutoModel.from_pretrained(
     pretrained_model_name, 
@@ -47,11 +48,21 @@ with torch.inference_mode():
     outputs = model(**inputs)
 '''
 inputs = make_transform()(image).to(model.device)
-with torch.inference_mode():
+with torch.no_grad():
     outputs = model(inputs.unsqueeze(0))
 
 
-print(outputs.pooler_output.shape, outputs.last_hidden_state.shape)
-# dinov3: embeddings = torch.cat([cls_token, register_tokens, patch_embeddings], dim=1)
-#pooled_output = 
-#print("Pooled output shape:", pooled_output.shape)
+    print(outputs.pooler_output.shape, outputs.last_hidden_state.shape)
+
+    z = outputs.last_hidden_state.flatten(0, -2)
+    z -= z.mean(dim=0)
+    z /= z.std(dim=0)
+
+    z *= (z.shape[0]**-0.5)
+
+    print(z.T @ z)
+
+    # print(outputs.last_hidden_state.mean(dim=-2), outputs.last_hidden_state.std(dim=-2))
+    # dinov3: embeddings = torch.cat([cls_token, register_tokens, patch_embeddings], dim=1)
+    #pooled_output = 
+    #print("Pooled output shape:", pooled_output.shape)

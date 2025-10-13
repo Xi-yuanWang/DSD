@@ -1353,12 +1353,21 @@ def train_one_epoch_flowtok(
     loss_fn: torch.nn.Module,
     discriminator_optimizer: torch.optim.Optimizer,
     discriminator_loss_scaler: misc.NativeScalerWithGradNormCount,
+    dinov3: torch.nn.Module
 ):
+    args.no_perturb = (args.mask_ratio + args.noise_ratio) < 1e-3
     #torch.autograd.set_detect_anomaly(True)
     #torch._dynamo.config.disable = True
     torch.cuda.empty_cache()
     model.train(True)
     ema_model.eval()
+    dinov3.eval()
+
+    IMAGENETMEAN = torch.tensor((0.485, 0.456, 0.406)).reshape(-1, 1, 1).cuda()
+    IMAGENETSTD = torch.tensor((0.229, 0.224, 0.225)).reshape(-1, 1, 1).cuda()
+
+    def to_IMAGENET_NORMAL(x):
+        return (x-IMAGENETMEAN)/IMAGENETSTD
 
     metric_file = os.path.join(args.log_dir, "training_metrics.json")
     metric_logger = MetricLogger(delimiter="  ", output_file=metric_file, prefetch=True)
@@ -1377,6 +1386,8 @@ def train_one_epoch_flowtok(
         calib_global_step = int(frac_epoch * 1000)
         x = data_dict["img"]
 
+        
+
         x_aug = data_dict["img_aug"]
 
         optimizer.zero_grad(set_to_none=True)
@@ -1388,55 +1399,60 @@ def train_one_epoch_flowtok(
 
         # Forward pass and generator loss
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            t = torch.rand((x.shape[0], 1, 1), device=x.device, dtype=x.dtype)
+            with torch.no_grad():
+                x_dino = to_IMAGENET_NORMAL(x*0.5 + 0.5)
+                z_dinov3 = dinov3(x_dino).last_hidden_state
+                z_dinov3 = z_dinov3[:, 5:]
 
-            if False:
-                # cosine path
-                beta_t = torch.cos(0.5*torch.pi * t)
-                dot_beta = -0.5*torch.pi*torch.sin(0.5*torch.pi * t)
-                alpha_t = torch.sin(0.5*torch.pi * t)
-                dot_alpha = 0.5*torch.pi * torch.cos(0.5*torch.pi * t)
+            z, pathz, pathnoise, y, velopred, (align_loss1, align_loss2, align_loss3) = model(x, label=data_dict["label"], z_align=z_dinov3, checkpoint=True, no_perturb=args.no_perturb, separate=args.separate_forward)
+            if args.no_perturb:
+                z_nonoise = z
             else:
-                beta_t = 1 - t
-                dot_beta = torch.zeros_like(t)-1
-                alpha_t = t
-                dot_alpha = torch.zeros_like(t)+1
+                z, z_nonoise = z
+            
+            if args.separate_forward:
+                y, y_nonoise = y 
+                align_loss1, align_loss1_2 = align_loss1
+                align_loss2, align_loss2_2 = align_loss2
 
-            z, z_nonoise, pathz, pathnoise, y, haty, re_z, velopred, noise_r, mask_r = model(x, label=data_dict["label"], alpha_t=alpha_t, beta_t=beta_t, checkpoint=True)
             B = z_nonoise.shape[0]
-
-            num_diff_img = int(args.diff_img_ratio*B)
+            D = z_nonoise.flatten(1, -1).shape[1]
 
             targets = x * 0.5 + 0.5
-            targets = torch.concat((targets, targets[:num_diff_img]), dim=0)
-            reconstructions = torch.concat((y, haty[:num_diff_img]), dim=0) * 0.5 + 0.5
-
-            D_t = dot_alpha - dot_beta/beta_t * alpha_t
-            total_perturb_r = mask_r + (1-mask_r) * noise_r
-            denoise_ratio: torch.Tensor = 1 + (1 / (total_perturb_r).clamp_min(1e-2)) * (1 - total_perturb_r)
-            
-            D = z.flatten(1, -1).shape[1]
+            reconstructions = y * 0.5 + 0.5
             
             byol_diag, byol_nondiag = btloss.forward(z_nonoise, z)
 
-            diffbyol_diag, diffbyol_nondiag = btloss.forward(z_nonoise, re_z)
-            
             loss_dict = {
-                #"diff_loss": ((re_z - grad_leak(z_nonoise, args.diff_leak))*D_t.reshape(-1, 1, 1)).square().mean(),
-                #"denoise_loss": ((z - grad_leak(z_nonoise, args.denoise_leak))*denoise_ratio.reshape(-1, 1, 1)).square().mean(),
-                "diff_loss": ((velopred - grad_leak(z_nonoise-pathnoise, args.diff_leak))).square().mean(),
+                "align_loss1": align_loss1.mean(),
+                "align_loss2": align_loss2.mean(),
+                "align_loss3": align_loss3.mean(),
                 "byol_pos": (1-byol_diag).square().mean(),
                 "byol_neg": (byol_nondiag).square().mean(),
-                "diffbyol_pos": (1-diffbyol_diag).square().mean(),
-                "diffbyol_neg": (diffbyol_nondiag).square().mean()}
+                "diff_loss": ((velopred - grad_leak(z_nonoise-pathnoise, args.diff_leak))).square().mean(),
+                "reconstruction_cos": 1 - torch.cosine_similarity((targets-targets.mean(dim=(-1, -2), keepdim=True)).flatten(1, -1), (reconstructions-reconstructions.mean(dim=(-1, -2), keepdim=True)).flatten(1, -1), dim=-1).mean(),
+                "reconstruction_l1": F.smooth_l1_loss(targets, reconstructions, reduction="mean", beta=1e-2)
+                }
+            if args.separate_forward:
+                loss_dict["align_loss1_2"] = align_loss1_2
+                loss_dict["align_loss2_2"] = align_loss2_2
+                loss_dict["reconstruction_loss_nonoise"] = args.reconstruction_weight * (((x - y_nonoise) * 0.5).square().mean() + F.smooth_l1_loss(x, y_nonoise, reduction="mean", beta=2e-2))
             ae_loss, tloss_dict = loss_fn(targets, reconstructions, None, epoch, "generator")
             loss_dict.update(tloss_dict)
             
+            loss = ae_loss + (args.reconstruction_weight/6) * loss_dict["reconstruction_l1"]
+            loss = ae_loss + args.cos_weight * loss_dict["reconstruction_cos"]
+            # loss = ae_loss + args.log_weight * loss_dict["log_reconstruction_loss"]
             loss = ae_loss + args.diff_weight * loss_dict["diff_loss"]
-            # loss = loss + args.denoise_weight * loss_dict["denoise_loss"]
-            # loss = loss + args.cov_weight * (loss_dict["pos_covloss"]+(D**0.5) * loss_dict["neg_covloss"])
             loss = loss + args.byol_weight * (loss_dict["byol_pos"] + 0.5 * (D**0.5) * loss_dict["byol_neg"])
-            loss = loss + args.diffbyol_weight * (loss_dict["diffbyol_pos"] + 0.5 * (D**0.5) * loss_dict["diffbyol_neg"])
+            loss = loss + args.align1_weight * loss_dict["align_loss1"]
+            loss = loss + args.align2_weight * loss_dict["align_loss2"]
+            loss = loss + args.align3_weight * loss_dict["align_loss3"]
+
+            if args.separate_forward:
+                loss = loss + args.align1_weight * args.nonoise_weight * loss_dict["align_loss1_2"]
+                loss = loss + args.align2_weight * args.nonoise_weight * loss_dict["align_loss2_2"]
+                loss = loss + args.nonoise_weight * loss_dict["reconstruction_loss_nonoise"]
 
             # Process loss dictionary
             autoencoder_logs = {}

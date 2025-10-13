@@ -53,6 +53,10 @@ def main(args: argparse.Namespace) -> int:
     loss_fn = create_loss_module(args)
     discriminator_optimizer, discriminator_loss_scaler = create_optimizer_and_scaler(args, loss_fn)
 
+    
+    from transformers import AutoModel
+    dinov3_model = AutoModel.from_pretrained(args.dino_path).cuda()
+
     # setup distributed training
     if distributed.is_enabled():
         model = torch.nn.parallel.DistributedDataParallel(model, find_unused_parameters=True, static_graph=True)
@@ -91,7 +95,7 @@ def main(args: argparse.Namespace) -> int:
     for epoch in range(args.start_epoch, args.epochs):
         train_one_epoch_flowtok(
             args, model, data_loader_train, optimizer, loss_scaler, wandb_logger, epoch,
-            ema_model, loss_fn, discriminator_optimizer, discriminator_loss_scaler
+            ema_model, loss_fn, discriminator_optimizer, discriminator_loss_scaler, dinov3_model
         )
 
         # progress logging
@@ -151,6 +155,10 @@ def get_args_parser():
 
     # model parameters
     parser.add_argument("--model", default="detok_BB", type=str)
+    parser.add_argument("--m_align", default=0.0, type=float)
+    parser.add_argument("--align_layers", default=6, type=int)
+    parser.add_argument("--align_startlayer", default=2, type=int)
+    parser.add_argument("--head_layer", default=0, type=int)
     parser.add_argument("--use_znorm", action="store_true")
     parser.add_argument("--token_channels", default=16, type=int)
     parser.add_argument("--img_size", default=256, type=int)
@@ -160,6 +168,7 @@ def get_args_parser():
     parser.add_argument("--mask_ratio", default=0.0, type=float)
     parser.add_argument("--noise_ratio", default=0.0, type=float)
     parser.add_argument("--use_additive_noise", action="store_true")
+    parser.add_argument("--separate_forward", action="store_true")
 
 
     parser.add_argument("--max_alpha", default=0.99, type=float, help="noise standard deviation for training")
@@ -187,6 +196,12 @@ def get_args_parser():
     parser.add_argument("--byol_weight", default=1.0, type=float)
     parser.add_argument("--diffbyol_weight", default=1.0, type=float)
     parser.add_argument("--diff_img_ratio", default=1.0, type=float)
+    parser.add_argument("--align1_weight", default=1.0, type=float)
+    parser.add_argument("--align2_weight", default=1.0, type=float)
+    parser.add_argument("--align3_weight", default=1.0, type=float)
+    parser.add_argument("--cos_weight", default=1.0, type=float)
+    parser.add_argument("--log_weight", default=1.0, type=float)
+    parser.add_argument("--nonoise_weight", default=1.0, type=float)
 
     # logging parameters
     parser.add_argument("--output_dir", default="./work_dirs")
@@ -229,6 +244,7 @@ def get_args_parser():
     # dataset parameters
     parser.add_argument("--use_cached_tokens", action="store_true")
     parser.add_argument("--data_path", default="./data/imagenet/train", type=str)
+    parser.add_argument("--dino_path", default="dinov3-vitb16-pretrain-lvd1689m/", type=str)
     parser.add_argument("--num_classes", default=1000, type=int)
     parser.add_argument("--class_of_interest", default=[207, 360, 387, 974, 88, 979, 417, 279], type=int, nargs="+")
     parser.add_argument("--num_workers", default=10, type=int)
