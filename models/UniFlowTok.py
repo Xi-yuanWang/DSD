@@ -211,25 +211,29 @@ class UniTok(nn.Module):
         self.ln_pre = nn.LayerNorm(width, elementwise_affine=False)
         self.transformer = nn.ModuleList([Block(dim=width, num_heads=num_heads, norm_layer=partial(nn.LayerNorm, elementwise_affine=False)) for _ in range(num_layers - 3 * head_layers)])
         self.align_heads = nn.ModuleList([nn.Linear(width, align_width, bias=False) if align_width != width else nn.Identity() for _ in range(align_layers)])
-        self.ln_post = nn.LayerNorm(width, elementwise_affine=False)
+        self.ln_post = nn.LayerNorm(width, elementwise_affine=False, bias=False)
         # output layers
         self.encoder_transformer = nn.ModuleList([Block(dim=width, num_heads=num_heads, norm_layer=partial(nn.LayerNorm, elementwise_affine=False)) for _ in range(head_layers)])
         
-        self.latent_head = nn.Sequential(nn.Linear(width, self.token_channels), nn.LayerNorm(self.token_channels, elementwise_affine=False))
+        self.latent_head = nn.Sequential(nn.Linear(width, self.token_channels), nn.LayerNorm(self.token_channels, elementwise_affine=False, bias=False))
 
-        self.diffusion_transformer = nn.ModuleList([Block(dim=width, num_heads=num_heads, norm_layer=partial(nn.LayerNorm, elementwise_affine=False)) for _ in range(head_layers)])
+        self.diffusion_transformer = nn.ModuleList([Block(dim=width, num_heads=num_heads, norm_layer=partial(nn.LayerNorm, elementwise_affine=False, bias=False)) for _ in range(head_layers)])
         self.diffusion_head = nn.Linear(width, self.token_channels)
         nn.init.zeros_(self.diffusion_head.weight)
         nn.init.zeros_(self.diffusion_head.bias)
 
         self.decoder_transformer = nn.ModuleList([Block(dim=width, num_heads=num_heads, norm_layer=partial(nn.LayerNorm, elementwise_affine=False)) for _ in range(head_layers)])
 
-        midratio = 3
+        self.decoder_innorm = nn.LayerNorm(token_channels, elementwise_affine=False, bias=False)
+
+        midratio = 2
         self.img_head = nn.Sequential(
-            Rearrange("b (h w) c -> b c h w", h=self.grid_size, w=self.grid_size),
-            nn.Conv2d(width, midratio * self.patch_size * self.patch_size * 3, 1, padding=0),
+            nn.Linear(width, midratio * width),
             nn.SiLU(inplace=True),
-            Rearrange("b (p1 p2 c) h w -> b c (h p1) (w p2)", p1=self.patch_size, p2=self.patch_size),
+            Rearrange("b (h w) c -> b c h w", h=self.grid_size, w=self.grid_size),
+            nn.Conv2d(midratio * width, midratio * self.patch_size * self.patch_size * 3, 1, padding=0),
+            Rearrange("b (p1 p2 c) h w -> b c (h p1) (w p2)", p1=self.patch_size, p2=self.patch_size), 
+            # here small inner dimension makes activation harmful
             nn.Conv2d(midratio * 3, 3, 3, padding=1)
         )
         #nn.init.zeros_(self.img_head[-1].weight)
@@ -342,7 +346,7 @@ class UniTok(nn.Module):
 
     def decoder_forward(self, z: Tensor, checkpoint=False, z_align: Tensor=None) -> Tensor:
         """forward pass through decoder."""
-        z = self.latent_embed(z)
+        z = self.latent_embed(self.decoder_innorm(z))
         etokens = self.extra_token_emb + self.decode_emb
         z = torch.concat((z, etokens.expand(z.shape[0], -1, -1)), dim=1)
         z, align_loss = self.modelforward(z, checkpoint, z_align)
@@ -354,7 +358,7 @@ class UniTok(nn.Module):
         """forward pass through decoder."""
         B = z.shape[0]
         z = torch.concat((z, z1), dim=0)
-        z = self.latent_embed(z)
+        z = self.latent_embed(self.decoder_innorm(z))
         etokens = self.extra_token_emb + self.decode_emb
         z = torch.concat((z, etokens.expand(z.shape[0], -1, -1)), dim=1)
         z, align_loss = self.aux_modelforward(z, checkpoint, B, z_align)
@@ -485,8 +489,8 @@ class FlowTok(nn.Module):
 
     def pathaug(self, x):
         B = x.shape[0]
-        ratio = torch.rand((B, 1, 1), device=x.device, dtype=x.dtype)
-        # ratio = torch.sigmoid(torch.randn((B, 1, 1), device=x.device, dtype=x.dtype))
+        # ratio = torch.rand((B, 1, 1), device=x.device, dtype=x.dtype)
+        ratio = torch.sigmoid(1.5 + 1.5 * torch.randn((B, 1, 1), device=x.device, dtype=x.dtype))
         noise = torch.randn_like(x)
         x = ratio * x + (1-ratio) * noise
         return x

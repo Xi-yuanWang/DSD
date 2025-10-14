@@ -339,7 +339,7 @@ class PerceptualLoss(torch.nn.Module):
             input_feats, pred_feats = self.convnext(inputs_norm), self.convnext(pred_norm)
             convnext_loss = F.mse_loss(input_feats, pred_feats, reduction="mean")
             convnext_loss += 1 - F.cosine_similarity(input_feats.flatten(1, -1), pred_feats.flatten(1, -1), dim=-1).mean()
-            convnext_loss += 0.25 * F.smooth_l1_loss(input_feats, pred_feats, reduction="mean", beta=0.05)
+            convnext_loss += F.smooth_l1_loss(input_feats, pred_feats, reduction="mean", beta=0.05)
             if self.loss_weight_convnext is None:
                 num_losses += 1
                 loss += convnext_loss

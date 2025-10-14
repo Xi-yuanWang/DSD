@@ -1440,7 +1440,7 @@ def train_one_epoch_flowtok(
             ae_loss, tloss_dict = loss_fn(targets, reconstructions, None, epoch, "generator")
             loss_dict.update(tloss_dict)
             
-            loss = ae_loss + (args.reconstruction_weight/6) * loss_dict["reconstruction_l1"]
+            loss = ae_loss + args.reconstruction_weight * loss_dict["reconstruction_l1"]
             loss = ae_loss + args.cos_weight * loss_dict["reconstruction_cos"]
             # loss = ae_loss + args.log_weight * loss_dict["log_reconstruction_loss"]
             loss = ae_loss + args.diff_weight * loss_dict["diff_loss"]
