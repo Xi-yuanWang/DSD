@@ -464,8 +464,11 @@ class FlowTok(nn.Module):
             self.unitok.label_emb]
 
         for m in module_recover:
-            for param in m.parameters():
-                param.requires_grad_(True)
+            if hasattr(m, "requires_grad_"):
+                m.requires_grad_(True)
+            else:
+                for param in m.parameters():
+                    param.requires_grad_(True)
 
         params_M = sum(p.numel() for p in self.parameters() if p.requires_grad) / 1e6
         logger.info(f"[FlowTok] trainable params: {params_M:.2f}M (after freezing all but decoder)")
@@ -496,13 +499,11 @@ class FlowTok(nn.Module):
         return x
 
     def forward_noperturb(self, x: Tensor, label: Tensor, z_align: Tensor, checkpoint: bool=False):
-        B = x.shape[0]
-        if z_align is not None:
-            z_align = self.z_alignnorm(self.z_alignhead(z_align).flatten(0, -2)).unflatten(0, (B, -1))
+        checkpoint = False #!!
         z, align_loss1 = self.unitok.encoder_forward(x, mask_ratio=0.0, noise_ratio=0.0, checkpoint=checkpoint, z_align=z_align)
 
         y, align_loss2 = self.unitok.decoder_forward(
-            self.pathaug(z),
+            z,
             checkpoint=checkpoint,
             z_align=z_align)
         
@@ -541,7 +542,10 @@ class FlowTok(nn.Module):
         assert x.shape == x_aug.shape
         '''
         B = x.shape[0]
-
+        '''
+        if z_align is not None:
+            z_align = self.z_alignnorm(self.z_alignhead(z_align).flatten(0, -2)).unflatten(0, (B, -1))
+        '''
         if no_perturb:
             return self.forward_noperturb(x, label, z_align, checkpoint)
 

@@ -46,13 +46,18 @@ def main(args: argparse.Namespace) -> int:
 
     # initialize models and optimizers
     model, ema_model = create_reconstruction_model(args)
-    if args.train_decoder_only and hasattr(model, "freeze_everything_but_decoder"):
-        model.freeze_everything_but_decoder(no_freeze_enc_head=args.no_freeze_enc_head)
 
     optimizer, loss_scaler = create_optimizer_and_scaler(args, model)
     loss_fn = create_loss_module(args)
     discriminator_optimizer, discriminator_loss_scaler = create_optimizer_and_scaler(args, loss_fn)
 
+    # resume from checkpoint if needed
+    ckpt_resume(
+        args, model, optimizer, loss_scaler, ema_model,
+        loss_fn, discriminator_optimizer, discriminator_loss_scaler
+    )
+    if args.train_decoder_only and hasattr(model, "freeze_everything_but_decoder"):
+        model.freeze_everything_but_decoder()
     
     from transformers import AutoModel
     dinov3_model = AutoModel.from_pretrained(args.dino_path).cuda()
@@ -65,12 +70,6 @@ def main(args: argparse.Namespace) -> int:
     # get models without DDP wrapper
     model_wo_ddp = model.module if hasattr(model, "module") else model
     loss_module_wo_ddp = loss_fn.module if hasattr(loss_fn, "module") else loss_fn
-
-    # resume from checkpoint if needed
-    ckpt_resume(
-        args, model_wo_ddp, optimizer, loss_scaler, ema_model,
-        loss_module_wo_ddp, discriminator_optimizer, discriminator_loss_scaler
-    )
 
     # initial visualization
     if args.vis_only:
