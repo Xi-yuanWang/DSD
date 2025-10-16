@@ -267,6 +267,7 @@ class PerceptualLoss(torch.nn.Module):
         super().__init__()
         self.lpips = None
         self.convnext = None
+        self.dinov3_model = None
         self.loss_weight_lpips = None
         self.loss_weight_convnext = None
         self._data_range_checked = False
@@ -277,18 +278,24 @@ class PerceptualLoss(torch.nn.Module):
         # E.g., lpips-convnext_s-1.0-2.0 refers to compute the perceptual loss
         # using both the convnext_s and lpips, and average the final loss with
         # (1.0 * loss(lpips) + 2.0 * loss(convnext_s)) / (1.0 + 2.0).
-        if "lpips" in model_name:
-            self.lpips = LPIPS().eval()
 
-        if "convnext_s" in model_name:
-            self.convnext = models.convnext_small(weights=models.ConvNeXt_Small_Weights.IMAGENET1K_V1).eval()
+        if "dino" in model_name:
+            from transformers import AutoModel
+            self.dinov3_model = AutoModel.from_pretrained(model_name).eval().cuda()
 
-        if "lpips" in model_name and "convnext_s" in model_name:
-            loss_config = model_name.split("-")[-2:]
-            self.loss_weight_lpips, self.loss_weight_convnext = float(loss_config[0]), float(loss_config[1])
-            logger.info(
-                f"loss weights - lpips: {self.loss_weight_lpips}, convnext: {self.loss_weight_convnext}"
-            )
+        else:
+            if "lpips" in model_name:
+                self.lpips = LPIPS().eval()
+
+            if "convnext_s" in model_name:
+                self.convnext = models.convnext_small(weights=models.ConvNeXt_Small_Weights.IMAGENET1K_V1).eval()
+
+            if "lpips" in model_name and "convnext_s" in model_name:
+                loss_config = model_name.split("-")[-2:]
+                self.loss_weight_lpips, self.loss_weight_convnext = float(loss_config[0]), float(loss_config[1])
+                logger.info(
+                    f"loss weights - lpips: {self.loss_weight_lpips}, convnext: {self.loss_weight_convnext}"
+                )
 
         self.register_buffer("imagenet_mean", Tensor(_IMAGENET_MEAN)[None, :, None, None])
         self.register_buffer("imagenet_std", Tensor(_IMAGENET_STD)[None, :, None, None])
@@ -339,13 +346,23 @@ class PerceptualLoss(torch.nn.Module):
             input_feats, pred_feats = self.convnext(inputs_norm), self.convnext(pred_norm)
             convnext_loss = F.mse_loss(input_feats, pred_feats, reduction="mean")
             convnext_loss += 1 - F.cosine_similarity(input_feats.flatten(1, -1), pred_feats.flatten(1, -1), dim=-1).mean()
-            convnext_loss += F.smooth_l1_loss(input_feats, pred_feats, reduction="mean", beta=0.05)
+            convnext_loss += (1/6) * F.smooth_l1_loss(input_feats, pred_feats, reduction="mean", beta=0.05)
             if self.loss_weight_convnext is None:
                 num_losses += 1
                 loss += convnext_loss
             else:
                 num_losses += self.loss_weight_convnext
                 loss += self.loss_weight_convnext * convnext_loss
+
+        if self.dinov3_model is not None:
+            inputs_norm = (inputs - self.imagenet_mean) / self.imagenet_std
+            pred_norm = (pred - self.imagenet_mean) / self.imagenet_std
+
+            input_feats, pred_feats = self.dinov3_model(inputs_norm).last_hidden_state.flatten(1, -1), self.dinov3_model(pred_norm).last_hidden_state.flatten(1, -1) # 
+            dino_loss = F.mse_loss(input_feats, pred_feats, reduction="mean")
+            dino_loss += 1 - F.cosine_similarity(input_feats, pred_feats, dim=-1).mean()
+            loss = dino_loss
+            num_losses = 1
 
         # weighted average
         loss = loss / num_losses

@@ -61,6 +61,8 @@ def main(args: argparse.Namespace) -> int:
     
     from transformers import AutoModel
     dinov3_model = AutoModel.from_pretrained(args.dino_path).cuda()
+    for p in dinov3_model.parameters():
+        p.requires_grad_(False)
 
     # setup distributed training
     if distributed.is_enabled():
@@ -92,6 +94,7 @@ def main(args: argparse.Namespace) -> int:
     start_time = time.time()
 
     for epoch in range(args.start_epoch, args.epochs):
+        data_loader_train.sampler.set_epoch(epoch)
         train_one_epoch_flowtok(
             args, model, data_loader_train, optimizer, loss_scaler, wandb_logger, epoch,
             ema_model, loss_fn, discriminator_optimizer, discriminator_loss_scaler, dinov3_model
