@@ -563,7 +563,7 @@ class FlowTok(nn.Module):
 
     def maskpathaug(self, x):
         B, L = x.shape[0], x.shape[1]
-        ratio = torch.sigmoid(3 + 1 * torch.randn((B, 1, 1), device=x.device, dtype=x.dtype))#.clamp_min_(0.3)
+        ratio = torch.sigmoid(4 + 1 * torch.randn((B, 1, 1), device=x.device, dtype=x.dtype))#.clamp_min_(0.3)
         ratio = 1-ratio
         # ratio = 0.7 * torch.rand((B, 1, 1), device=x.device, dtype=x.dtype)
         #mask = torch.rand((B, L, 1), device=x.device, dtype=x.dtype) < ratio
@@ -574,7 +574,7 @@ class FlowTok(nn.Module):
     def pathaug(self, x):
         x = self.maskpathaug(x)
         B, L = x.shape[0], x.shape[1]
-        ratio = torch.sigmoid(3 + 1 * torch.randn((B, L, 1), device=x.device, dtype=x.dtype))
+        ratio = torch.sigmoid(4 + 1 * torch.randn((B, L, 1), device=x.device, dtype=x.dtype))
         # ratio = torch.rand((B, L, 1), device=x.device, dtype=x.dtype)
         noise = torch.randn_like(x)
         x = ratio * x + (1-ratio) * noise
@@ -585,7 +585,7 @@ class FlowTok(nn.Module):
         checkpoint = False #!!
         B, L = x.shape[0], z_align.shape[1]
         z_align1 = self.z_alignnorm(self.z_alignhead(z_align).flatten(0, -2)).unflatten(0, (B, -1))
-        z, align_loss1 = self.unitok.encoder_forward(x, mask_ratio=0.0, noise_ratio=0.0, checkpoint=checkpoint, z_align=z_align1)
+        z, align_loss1 = self.unitok.encoder_forward(x, mask_ratio=self.mask_ratio, noise_ratio=self.noise_ratio, checkpoint=checkpoint, z_align=z_align1)
 
         y, align_loss2 = self.unitok.decoder_forward(
             self.pathaug(z),

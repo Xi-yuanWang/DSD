@@ -1429,7 +1429,7 @@ def train_one_epoch_flowtok(
                 "align_loss3": align_loss3.mean(),
                 "byol_pos": (1-byol_diag).square().mean(),
                 "byol_neg": (byol_nondiag).square().mean(),
-                "diff_loss": 2*F.huber_loss(velopred, grad_leak(z_nonoise-pathnoise, args.diff_leak), reduction="mean"),
+                "diff_loss": 2*F.huber_loss(velopred, grad_leak(z_nonoise-pathnoise, args.diff_leak), reduction="mean", delta=5),
                 "reconstruction_cos": 1 - torch.cosine_similarity((targets-targets.mean(dim=(-1, -2), keepdim=True)).flatten(1, -1), (reconstructions-reconstructions.mean(dim=(-1, -2), keepdim=True)).flatten(1, -1), dim=-1).mean(),
                 "reconstruction_l1": F.smooth_l1_loss(targets, reconstructions, reduction="mean", beta=1e-2)
                 }
