@@ -1404,8 +1404,8 @@ def train_one_epoch_flowtok(
                 z_dinov3 = dinov3(x_dino).last_hidden_state
                 z_dinov3 = z_dinov3[:, 5:]
 
-            z, pathz, pathnoise, y, velopred, (align_loss1, align_loss2, align_loss3) = model(x, label=data_dict["label"], z_align=z_dinov3, checkpoint=True, no_perturb=args.no_perturb, separate=args.separate_forward)
-            if args.no_perturb:
+            z, pathz, pathnoise, y, velopred, (align_loss1, align_loss2, align_loss3), z_align2 = model(x, label=data_dict["label"], z_align=z_dinov3, checkpoint=True)#, no_perturb=args.no_perturb, separate=args.separate_forward)
+            if True:# args.no_perturb:
                 z_nonoise = z
             else:
                 z, z_nonoise = z
@@ -1421,7 +1421,7 @@ def train_one_epoch_flowtok(
             targets = x * 0.5 + 0.5
             reconstructions = y * 0.5 + 0.5
             
-            byol_diag, byol_nondiag = btloss.forward(z_nonoise, z)
+            byol_diag, byol_nondiag = btloss.forward(z_nonoise, z_align2)
 
             loss_dict = {
                 "align_loss1": align_loss1.mean(),
@@ -1429,7 +1429,7 @@ def train_one_epoch_flowtok(
                 "align_loss3": align_loss3.mean(),
                 "byol_pos": (1-byol_diag).square().mean(),
                 "byol_neg": (byol_nondiag).square().mean(),
-                "diff_loss": ((velopred - grad_leak(z_nonoise-pathnoise, args.diff_leak))).square().mean(),
+                "diff_loss": 2*F.huber_loss(velopred, grad_leak(z_nonoise-pathnoise, args.diff_leak), reduction="mean"),
                 "reconstruction_cos": 1 - torch.cosine_similarity((targets-targets.mean(dim=(-1, -2), keepdim=True)).flatten(1, -1), (reconstructions-reconstructions.mean(dim=(-1, -2), keepdim=True)).flatten(1, -1), dim=-1).mean(),
                 "reconstruction_l1": F.smooth_l1_loss(targets, reconstructions, reduction="mean", beta=1e-2)
                 }

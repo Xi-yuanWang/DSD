@@ -238,6 +238,8 @@ nohup torchrun --nproc_per_node=8 main_flowtok.py --project uniflowtok --exp_nam
 
 nohup torchrun --nproc_per_node=8 main_flowtok.py --project uniflowtok --exp_name debug18 --use_znorm --batch_size 256 --model FlowTok_MM --token_channels 16 --extra_tokens 16 --mask_ratio 0.0 --noise_ratio 0.00 --epochs 200 --discriminator_start_epoch 100 --dino_path dinov3-vits16plus-pretrain-lvd1689m/ --align_layers 5 --align_startlayer 0 --head_layer 1 --warmup_rate 0.005 --data_path /data/imagenet/train --auto_resume  --vis_freq 1 --grad_clip 3.0 --perceptual_weight 1. --reconstruction_weight 32 --cos_weight 1. --diff_weight 1.0 --diff_leak 1.0  --byol_weight 1.0 --align1_weight 10. --align2_weight 10. --align3_weight 10. --perceptual_loss dinov3-vits16plus-pretrain-lvd1689m/ --weight_decay 1e-2 --ema_rate 0.99 >> uniflowtok18.out & # with (1, 3) noise and uniform mask pathaug, dit block for flow
 
+nohup torchrun --nproc_per_node=8 main_flowtok.py --project uniflowtok --exp_name debug19 --use_znorm --batch_size 192 --model FlowTok_MM --token_channels 16 --extra_tokens 16 --mask_ratio 0.7 --noise_ratio 0.05 --epochs 200 --discriminator_start_epoch 100 --dino_path dinov3-vits16plus-pretrain-lvd1689m/ --align_layers 8 --align_startlayer 0 --head_layer 0 --warmup_rate 0.005 --data_path /data/imagenet/train --auto_resume  --vis_freq 1 --grad_clip 3.0 --perceptual_weight 1. --reconstruction_weight 32 --cos_weight 1. --diff_weight 1.0 --diff_leak 1.0  --byol_weight 10.0 --align1_weight 3. --align2_weight 3. --align3_weight 3. --perceptual_loss dinov3-vits16plus-pretrain-lvd1689m/ --weight_decay 1e-2 --ema_rate 0.99 > uniflowtok19.out &
+
 # larger Image Head is helpful
 # l1 vs l2
 

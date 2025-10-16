@@ -435,6 +435,7 @@ class UniTok(nn.Module):
         
     def flow_forward(self, z: Tensor, label: Tensor, t: Tensor, checkpoint=False, z_align: Tensor=None) -> Tensor:
         """forward pass through decoder."""
+        z0 = z
         z = self.latent_embed(z)
         if self.training:
             label = self.random_label_flip(label)
@@ -444,7 +445,8 @@ class UniTok(nn.Module):
         z, align_loss = self.modelforward(z, checkpoint, z_align)
         z = self.head_modelforward(z, checkpoint, "dif", cond)
         z = z[:, :-self.extra_tokens]
-        ret = self.diffusion_head(z)#, cond)
+        # ret = self.diffusion_head(z)#, cond)
+        ret = (1/(1-t+1e-2)).reshape(-1, 1, 1) * (self.diffusion_head(z) - z0)
         if z_align is not None:
             return ret, align_loss
         return ret, None
@@ -514,6 +516,8 @@ class FlowTok(nn.Module):
         self.align_width = align_width
         self.z_alignnorm = nn.SyncBatchNorm(align_width, momentum=0.1, affine=False)
         self.z_alignhead = nn.Linear(align_width, align_width)
+        self.z_alignnorm2 = nn.SyncBatchNorm(token_channels*self.unitok.seq_len, momentum=0.1, affine=False)
+        self.z_alignhead2 = nn.Linear(align_width, token_channels)
 
     def freeze_everything_but_decoder(self) -> None:
         """freeze all parameters except the decoder, used for decoder fine-tuning"""
@@ -562,7 +566,8 @@ class FlowTok(nn.Module):
         ratio = torch.sigmoid(3 + 1 * torch.randn((B, 1, 1), device=x.device, dtype=x.dtype))#.clamp_min_(0.3)
         ratio = 1-ratio
         # ratio = 0.7 * torch.rand((B, 1, 1), device=x.device, dtype=x.dtype)
-        mask = torch.rand((B, L, 1), device=x.device, dtype=x.dtype) < ratio
+        #mask = torch.rand((B, L, 1), device=x.device, dtype=x.dtype) < ratio
+        mask = torch.rand_like(x) < ratio
         x = torch.where(mask, torch.randn_like(x), x)
         return x
 
@@ -575,45 +580,32 @@ class FlowTok(nn.Module):
         x = ratio * x + (1-ratio) * noise
         return x
 
-    def forward_noperturb(self, x: Tensor, label: Tensor, z_align: Tensor, checkpoint: bool=False):
+    @torch.compile
+    def forward(self, x: Tensor, label: Tensor, z_align: Tensor, checkpoint: bool=False):
         checkpoint = False #!!
-        z, align_loss1 = self.unitok.encoder_forward(x, mask_ratio=0.0, noise_ratio=0.0, checkpoint=checkpoint, z_align=z_align)
+        B, L = x.shape[0], z_align.shape[1]
+        z_align1 = self.z_alignnorm(self.z_alignhead(z_align).flatten(0, -2)).unflatten(0, (B, -1))
+        z, align_loss1 = self.unitok.encoder_forward(x, mask_ratio=0.0, noise_ratio=0.0, checkpoint=checkpoint, z_align=z_align1)
 
         y, align_loss2 = self.unitok.decoder_forward(
             self.pathaug(z),
             checkpoint=checkpoint,
-            z_align=z_align)
+            z_align=z_align1)
         
         t, pathnoise, _ = self.transport.sample(z)
         t = t.to(z)
         alpha_t = t 
         beta_t = 1 - t
         pathz = alpha_t.reshape(-1, 1, 1) * z + beta_t.reshape(-1, 1, 1) * pathnoise
-        velopred, align_loss3 = self.unitok.flow_forward(pathz, label, t, checkpoint, z_align)
+        velopred, align_loss3 = self.unitok.flow_forward(pathz, label, t, checkpoint, z_align1)
+
+        z_align2 = self.z_alignnorm2(self.z_alignhead2(z_align).flatten(1, -1)).unflatten(1, (L, -1))
         
-        return z, pathz, pathnoise, y, velopred, (align_loss1, align_loss2, align_loss3)
+        return z, pathz, pathnoise, y, velopred, (align_loss1, align_loss2, align_loss3), z_align2
     
-    def forward_separate(self, x: Tensor, label: Tensor, z_align: Tensor, checkpoint: bool=False):
-        """forward pass through the entire model."""
-        '''
-        assert x.shape == x_aug.shape
-        '''
-        B = x.shape[0]
-
-        (z, z_nonoise), (align_loss1, align_loss1_2) = self.unitok.encoder_auxforward(x, x, mask_ratio=self.mask_ratio, noise_ratio=self.noise_ratio, checkpoint=checkpoint, z_align=z_align)
-        (y, y_nonoise), (align_loss2, align_loss2_2) = self.unitok.decoder_auxforward(self.pathaug(z), z_nonoise, checkpoint=checkpoint, z_align=z_align)
-        t, pathnoise, _ = self.transport.sample(z_nonoise)
-        t = t.to(z_nonoise)
-        alpha_t = t 
-        beta_t = 1 - t
-        pathz = alpha_t.reshape(-1, 1, 1) * z_nonoise + beta_t.reshape(-1, 1, 1) * pathnoise
-        velopred, align_loss3 = self.unitok.flow_forward(pathz, label, t, checkpoint, z_align)
-        
-        return (z, z_nonoise), pathz, pathnoise, (y, y_nonoise), velopred, ((align_loss1, align_loss1_2), (align_loss2, align_loss2_2), align_loss3)
-
-
+    
     @torch.compile
-    def forward(self, x: Tensor, label: Tensor, z_align: Tensor, checkpoint: bool=False, no_perturb: bool=False, separate: bool=False):
+    def forward_aux(self, x: Tensor, label: Tensor, z_align: Tensor, checkpoint: bool=False, no_perturb: bool=False, separate: bool=False):
         """forward pass through the entire model."""
         '''
         assert x.shape == x_aug.shape
