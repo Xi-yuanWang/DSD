@@ -274,9 +274,12 @@ class UniTok(nn.Module):
         self.latent_head = nn.Sequential(nn.Linear(width, self.token_channels), nn.LayerNorm(self.token_channels, elementwise_affine=False, bias=False))
 
         self.diffusion_transformer = nn.ModuleList([DiTBlock(dim=width, num_heads=num_heads, norm_layer=partial(nn.LayerNorm, elementwise_affine=False, bias=False)) for _ in range(head_layers)])
-        self.diffusion_head = nn.Sequential(nn.LayerNorm(width, elementwise_affine=False), nn.Linear(width, self.token_channels))
+        self.diffusion_headaffine = nn.Sequential(nn.SiLU(), nn.Linear(width, 2 * width))
+        self.diffusion_head = nn.Sequential(nn.Linear(width, self.token_channels))
         nn.init.zeros_(self.diffusion_head[-1].weight)
         nn.init.zeros_(self.diffusion_head[-1].bias)
+        nn.init.zeros_(self.diffusion_headaffine[-1].weight)
+        nn.init.zeros_(self.diffusion_headaffine[-1].bias)
         # self.diffusion_head = ModulatedLinear(width, self.token_channels, norm_layer=partial(nn.LayerNorm, elementwise_affine=False))
 
         self.decoder_transformer = nn.ModuleList([Block(dim=width, num_heads=num_heads, norm_layer=partial(nn.LayerNorm, elementwise_affine=False)) for _ in range(head_layers)])
@@ -445,8 +448,10 @@ class UniTok(nn.Module):
         z, align_loss = self.modelforward(z, checkpoint, z_align)
         z = self.head_modelforward(z, checkpoint, "dif", cond)
         z = z[:, :-self.extra_tokens]
-        # ret = self.diffusion_head(z)#, cond)
-        ret = (1/(1-t+1e-2)).reshape(-1, 1, 1) * (self.diffusion_head(z) - z0)
+
+        affine_s, affine_o = self.diffusion_headaffine(cond).chunk(2, dim=-1)
+        ret = self.diffusion_head((1+affine_s.unsqueeze(1)) * z + affine_o.unsqueeze(1)) 
+        # ret = (1/(1-t+1e-2)).reshape(-1, 1, 1) * (self.diffusion_head(z) - z0)
         if z_align is not None:
             return ret, align_loss
         return ret, None
@@ -506,7 +511,7 @@ class FlowTok(nn.Module):
         params_M = sum(p.numel() for p in self.parameters() if p.requires_grad) / 1e6
         logger.info(f"[FlowTok] params: {params_M:.2f}M")
 
-        self.transport = create_transport(use_cosine_loss=True, use_lognorm=False)
+        self.transport = create_transport("linear", "velocity", use_cosine_loss=True, use_lognorm=False)
         self.sampler = Sampler(self.transport)
         self.sample_fn = self.sampler.sample_ode(
             sampling_method="euler",
