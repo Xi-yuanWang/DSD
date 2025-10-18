@@ -53,16 +53,18 @@ def get_rope_tensor(
     coord_y = torch.linspace(0, 1, seq_w)
     coords_all = torch.cartesian_prod(coord_x, coord_y)
     if extra_token > 0:
-        extra_h = int(extra_token**0.5 + 0.01)
+        # extra_h = int(extra_token**0.5 + 0.01)
+        extra_h = 1
         extra_w = extra_token // extra_h
-        extra_x = torch.linspace(1/(extra_h + 1), extra_h/(extra_h+1), extra_h)
-        extra_y = torch.linspace(1/(extra_w + 1), extra_w/(extra_w+1), extra_w)
+        # extra_x = torch.linspace(1/(extra_h + 1), extra_h/(extra_h+1), extra_h)
+        # extra_y = torch.linspace(1/(extra_w + 1), extra_w/(extra_w+1), extra_w)
+        extra_x = torch.linspace(0.5, 0.5, extra_h)
+        extra_y = torch.linspace(0.5, 0.5, extra_w)
         extra_all = torch.cartesian_prod(extra_x, extra_y)
         coords_all = torch.concat((coords_all, extra_all), dim=0)
     angle = coords_all @ freqs_2d
     rope_tensor = torch.cat([angle.cos(), angle.sin()], dim=-1)
     return rope_tensor
-
 
 # ================================
 # Neural Network Components
@@ -194,11 +196,12 @@ def btloss(x: Tensor, y: Tensor):
     y = y.flatten(0, -2)
     # x = (x - x.mean(dim=0))/(x.std(dim=0) + EPS)
     # y = (y - y.mean(dim=0))/(y.std(dim=0) + EPS)
+    
     B, D = x.shape[0], x.shape[1]
     cov = ((B**-0.5) * x.T) @ ((B**-0.5) * y)
     diagcov = torch.diagonal(cov)
     nondiagcov = cov.flatten()[1:].reshape(D-1, D+1)[:, :-1]
-    return (1-diagcov).square().mean() + 0.5 * (D**0.5) * (nondiagcov.square().mean())
+    return (1-diagcov).square().mean() + 0.5 * (D**0.5) * (nondiagcov.square().mean()) + 0.1 * (1 - F.cosine_similarity(x, y, dim=-1).mean())
 
 # ================================
 # Encoder and Decoder
@@ -240,6 +243,9 @@ class UniTok(nn.Module):
 
         self.extra_tokens = extra_tokens
         self.extra_token_emb = nn.Parameter(torch.zeros(extra_tokens, width), requires_grad=True) #zero init is better
+
+        self.seq_token_emb = nn.Parameter(torch.randn(self.seq_len, width), requires_grad=True) #zero init is better
+
         self.mask_emb = nn.Parameter(torch.zeros(1, width), requires_grad=True)
         self.encode_emb = nn.Parameter(torch.zeros(1, width), requires_grad=True)
         self.decode_emb = nn.Parameter(torch.zeros(1, width), requires_grad=True)
@@ -257,7 +263,7 @@ class UniTok(nn.Module):
             nn.Linear(2*width, width)
         )
         #!!! is unknown
-        self.latent_embed = nn.Sequential(nn.Linear(self.token_channels, width), nn.SiLU(inplace=True), nn.Linear(width, width, bias=False))
+        self.latent_embed = nn.Sequential(nn.Linear(self.token_channels, 2 * width), nn.SiLU(inplace=True), nn.Linear(2 * width, width, bias=False))
 
         # learnable embeddings
         # scale = width**-0.5
@@ -274,7 +280,7 @@ class UniTok(nn.Module):
         self.latent_head = nn.Sequential(nn.Linear(width, self.token_channels), nn.LayerNorm(self.token_channels, elementwise_affine=False, bias=False))
 
         self.diffusion_transformer = nn.ModuleList([DiTBlock(dim=width, num_heads=num_heads, norm_layer=partial(nn.LayerNorm, elementwise_affine=False, bias=False)) for _ in range(head_layers)])
-        self.diffusion_headaffine = nn.Sequential(nn.SiLU(), nn.Linear(width, 2 * width))
+        self.diffusion_headaffine = nn.Sequential(nn.SiLU(), nn.Linear(width, 2 * width + token_channels))
         self.diffusion_head = nn.Sequential(nn.Linear(width, self.token_channels))
         nn.init.zeros_(self.diffusion_head[-1].weight)
         nn.init.zeros_(self.diffusion_head[-1].bias)
@@ -318,6 +324,14 @@ class UniTok(nn.Module):
             return x
         mask_r = mask_ratio * torch.rand((x.shape[0], 1), device=x.device)
         mask = torch.rand((x.shape[0], self.seq_len), device=x.device) < mask_r
+        x = torch.where(mask.unsqueeze(-1), self.mask_emb.unsqueeze(0), x)
+        return x
+    
+    def ApplyMatryoshkaMask(self, x: Tensor):
+        mask_r = 1.999 * torch.rand((x.shape[0], 1), device=x.device) - 1.0
+        mask = 1 - ((self.extra_tokens - 1)/ self.extra_tokens) * torch.linspace(0, 1, self.extra_tokens, device=x.device)
+        mask = mask.unsqueeze(0).repeat(x.shape[0], 1)
+        mask = mask < mask_r
         x = torch.where(mask.unsqueeze(-1), self.mask_emb.unsqueeze(0), x)
         return x
     
@@ -386,72 +400,49 @@ class UniTok(nn.Module):
         x = self.patch_embed(x)
         x = self.applymask(x, mask_ratio)
         
+        x = x + self.seq_token_emb
         etokens = self.extra_token_emb + self.encode_emb
         x = torch.concat((x, etokens.expand(x.shape[0], -1, -1)), dim=1)
 
         x = self.encoder_innorm(x)
         x = self.head_modelforward(x, checkpoint, "enc")
         x, align_loss = self.modelforward(x, checkpoint, z_align)
-        x = x[:, :-self.extra_tokens]
+        x = x[:, -self.extra_tokens:]
         return self.latent_head(x), align_loss
-
-    def encoder_auxforward(self, x: Tensor, x1: Tensor, mask_ratio: float = 0., noise_ratio: float=0., checkpoint: bool=False, z_align: Tensor=None):
-        """forward pass through encoder."""
-        B = x.shape[0]
-        x = self.applynoise(x, noise_ratio)
-        x = self.patch_embed(x)
-        x = self.applymask(x, mask_ratio)
-        x1 = self.patch_embed(x1)
-        x = torch.concat((x, x1), dim=0)
-        etokens = self.extra_token_emb + self.encode_emb
-        x = torch.concat((x, etokens.expand(x.shape[0], -1, -1)), dim=1)
-
-        x = self.encoder_innorm(x)
-        x = self.head_modelforward(x, checkpoint, "enc")
-        x, align_loss = self.aux_modelforward(x, checkpoint, B, z_align)
-        x = x[:, :-self.extra_tokens]
-        ret = self.latent_head(x)
-        return (ret[:B], ret[B:]), align_loss
 
     def decoder_forward(self, z: Tensor, checkpoint=False, z_align: Tensor=None) -> Tensor:
         """forward pass through decoder."""
         z = self.latent_embed(self.decoder_innorm(z))
-        etokens = self.extra_token_emb + self.decode_emb
-        z = torch.concat((z, etokens.expand(z.shape[0], -1, -1)), dim=1)
+        if self.training:
+            z = self.ApplyMatryoshkaMask(z)
+        z = z + self.extra_token_emb
+        seqtokens = self.seq_token_emb + self.decode_emb
+        z = torch.concat((seqtokens.expand(z.shape[0], -1, -1), z), dim=1)
+
         z, align_loss = self.modelforward(z, checkpoint, z_align)
         z = self.head_modelforward(z, checkpoint, "dec")
         z = z[:, :-self.extra_tokens]
         return self.img_head(z), align_loss
-        
-    def decoder_auxforward(self, z: Tensor, z1: Tensor, checkpoint=False, z_align: Tensor=None) -> Tensor:
-        """forward pass through decoder."""
-        B = z.shape[0]
-        z = torch.concat((z, z1), dim=0)
-        z = self.latent_embed(self.decoder_innorm(z))
-        etokens = self.extra_token_emb + self.decode_emb
-        z = torch.concat((z, etokens.expand(z.shape[0], -1, -1)), dim=1)
-        z, align_loss = self.aux_modelforward(z, checkpoint, B, z_align)
-        z = self.head_modelforward(z, checkpoint, "dec")
-        z = z[:, :-self.extra_tokens]
-        ret = self.img_head(z)
-        return (ret[:B], ret[B:]), align_loss
-        
+                
     def flow_forward(self, z: Tensor, label: Tensor, t: Tensor, checkpoint=False, z_align: Tensor=None) -> Tensor:
         """forward pass through decoder."""
         z0 = z
         z = self.latent_embed(z)
+        
         if self.training:
             label = self.random_label_flip(label)
         cond = self.label_emb(label) + self.time_emb(t.reshape(-1, 1))
-        etokens = self.extra_token_emb + cond.unsqueeze(-2)
-        z = torch.concat((z, etokens), dim=1)
+        seqtokens = self.seq_token_emb + cond.unsqueeze(-2)
+        z = z + self.extra_token_emb
+        z = torch.concat((seqtokens, z), dim=1)
+        
         z, align_loss = self.modelforward(z, checkpoint, z_align)
         z = self.head_modelforward(z, checkpoint, "dif", cond)
-        z = z[:, :-self.extra_tokens]
+        z = z[:, -self.extra_tokens:]
 
-        affine_s, affine_o = self.diffusion_headaffine(cond).chunk(2, dim=-1)
-        ret = self.diffusion_head((1+affine_s.unsqueeze(1)) * z + affine_o.unsqueeze(1)) 
-        # ret = (1/(1-t+1e-2)).reshape(-1, 1, 1) * (self.diffusion_head(z) - z0)
+        affine_s, affine_o, affine_s1 = self.diffusion_headaffine(cond).split(self.width, dim=-1)
+        
+        ret = self.diffusion_head((1+affine_s.unsqueeze(1)) * z + affine_o.unsqueeze(1)) + affine_s1.unsqueeze(1) * z0
         if z_align is not None:
             return ret, align_loss
         return ret, None
@@ -511,7 +502,7 @@ class FlowTok(nn.Module):
         params_M = sum(p.numel() for p in self.parameters() if p.requires_grad) / 1e6
         logger.info(f"[FlowTok] params: {params_M:.2f}M")
 
-        self.transport = create_transport("linear", "velocity", use_cosine_loss=True, use_lognorm=False)
+        self.transport = create_transport("Linear", "velocity", use_cosine_loss=True, use_lognorm=False)
         self.sampler = Sampler(self.transport)
         self.sample_fn = self.sampler.sample_ode(
             sampling_method="euler",
@@ -519,11 +510,11 @@ class FlowTok(nn.Module):
             timestep_shift=0.3,
         )
         self.align_width = align_width
-        self.z_alignnorm = nn.SyncBatchNorm(align_width, momentum=0.1, affine=False)
-        self.z_alignhead = nn.Linear(align_width, align_width)
-        self.z_alignnorm2 = nn.SyncBatchNorm(token_channels*self.unitok.seq_len, momentum=0.1, affine=False)
-        self.z_alignhead2 = nn.Linear(align_width, token_channels)
-
+        self.z_alignnorm = nn.SyncBatchNorm(align_width, momentum=0.01, affine=False)
+        self.z_alignhead = nn.Identity() # nn.Linear(align_width, align_width)
+        self.z_alignnorm2 = nn.SyncBatchNorm(token_channels*self.unitok.extra_tokens, momentum=0.1, affine=False)
+        self.z_alignhead2 = nn.Linear(5 * align_width, self.unitok.extra_tokens * self.unitok.token_channels)
+        
     def freeze_everything_but_decoder(self) -> None:
         """freeze all parameters except the decoder, used for decoder fine-tuning"""
         for param in self.parameters():
@@ -555,7 +546,7 @@ class FlowTok(nn.Module):
         """generate samples using the model."""
         device = labels.device
         n_samples = labels.shape[0]
-        z = torch.randn(n_samples, 256, self.unitok.token_channels)
+        z = torch.randn(n_samples, self.unitok.extra_tokens, self.unitok.token_channels)
         z = z.to(device)
 
         model_kwargs = dict(y=labels)
@@ -568,16 +559,15 @@ class FlowTok(nn.Module):
 
     def maskpathaug(self, x):
         B, L = x.shape[0], x.shape[1]
-        ratio = torch.sigmoid(4 + 1 * torch.randn((B, 1, 1), device=x.device, dtype=x.dtype))#.clamp_min_(0.3)
-        ratio = 1-ratio
-        # ratio = 0.7 * torch.rand((B, 1, 1), device=x.device, dtype=x.dtype)
-        #mask = torch.rand((B, L, 1), device=x.device, dtype=x.dtype) < ratio
+        # ratio = torch.sigmoid(4 + 1 * torch.randn((B, 1, 1), device=x.device, dtype=x.dtype))#.clamp_min_(0.3)
+        # ratio = 1-ratio
+        ratio = 0.7 * torch.rand((B, 1, 1), device=x.device, dtype=x.dtype)
         mask = torch.rand_like(x) < ratio
         x = torch.where(mask, torch.randn_like(x), x)
         return x
 
     def pathaug(self, x):
-        x = self.maskpathaug(x)
+        # x = self.maskpathaug(x)
         B, L = x.shape[0], x.shape[1]
         ratio = torch.sigmoid(4 + 1 * torch.randn((B, L, 1), device=x.device, dtype=x.dtype))
         # ratio = torch.rand((B, L, 1), device=x.device, dtype=x.dtype)
@@ -589,7 +579,7 @@ class FlowTok(nn.Module):
     def forward(self, x: Tensor, label: Tensor, z_align: Tensor, checkpoint: bool=False):
         checkpoint = False #!!
         B, L = x.shape[0], z_align.shape[1]
-        z_align1 = self.z_alignnorm(self.z_alignhead(z_align).flatten(0, -2)).unflatten(0, (B, -1))
+        z_align1 = self.z_alignnorm(self.z_alignhead(z_align[:, 5:]).flatten(0, -2)).unflatten(0, (B, -1))
         z, align_loss1 = self.unitok.encoder_forward(x, mask_ratio=self.mask_ratio, noise_ratio=self.noise_ratio, checkpoint=checkpoint, z_align=z_align1)
 
         y, align_loss2 = self.unitok.decoder_forward(
@@ -604,7 +594,7 @@ class FlowTok(nn.Module):
         pathz = alpha_t.reshape(-1, 1, 1) * z + beta_t.reshape(-1, 1, 1) * pathnoise
         velopred, align_loss3 = self.unitok.flow_forward(pathz, label, t, checkpoint, z_align1)
 
-        z_align2 = self.z_alignnorm2(self.z_alignhead2(z_align).flatten(1, -1)).unflatten(1, (L, -1))
+        z_align2 = self.z_alignnorm2(self.z_alignhead2(z_align[:, :5].flatten(1, -1)))
         
         return z, pathz, pathnoise, y, velopred, (align_loss1, align_loss2, align_loss3), z_align2
     

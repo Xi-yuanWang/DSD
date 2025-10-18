@@ -1402,7 +1402,7 @@ def train_one_epoch_flowtok(
             with torch.no_grad():
                 x_dino = to_IMAGENET_NORMAL(x*0.5 + 0.5)
                 z_dinov3 = dinov3(x_dino).last_hidden_state
-                z_dinov3 = z_dinov3[:, 5:]
+                z_dinov3 = z_dinov3
 
             z, pathz, pathnoise, y, velopred, (align_loss1, align_loss2, align_loss3), z_align2 = model(x, label=data_dict["label"], z_align=z_dinov3, checkpoint=True)#, no_perturb=args.no_perturb, separate=args.separate_forward)
             if True:# args.no_perturb:
