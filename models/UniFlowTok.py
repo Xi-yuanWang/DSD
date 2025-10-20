@@ -190,18 +190,18 @@ class ModulatedLinear(nn.Module):
         return x
 
 @torch.compile
-def btloss(x: Tensor, y: Tensor):
+def btloss(x: Tensor, y: Tensor, neg_weight: float=10.):
     EPS = 1e-5
     x = x.flatten(0, -2)
     y = y.flatten(0, -2)
     # x = (x - x.mean(dim=0))/(x.std(dim=0) + EPS)
     # y = (y - y.mean(dim=0))/(y.std(dim=0) + EPS)
-    
+    # return (1 - F.cosine_similarity(x, y, dim=-1).mean())
     B, D = x.shape[0], x.shape[1]
     cov = ((B**-0.5) * x.T) @ ((B**-0.5) * y)
     diagcov = torch.diagonal(cov)
     nondiagcov = cov.flatten()[1:].reshape(D-1, D+1)[:, :-1]
-    return (1-diagcov).square().mean() + 0.5 * (D**0.5) * (nondiagcov.square().mean()) + 0.1 * (1 - F.cosine_similarity(x, y, dim=-1).mean())
+    return (1-diagcov).square().mean() + neg_weight * 0.5 * (D**0.5) * (nondiagcov.square().mean())# + 0.1 * (1 - F.cosine_similarity(x, y, dim=-1).mean())
 
 # ================================
 # Encoder and Decoder
@@ -413,8 +413,8 @@ class UniTok(nn.Module):
     def decoder_forward(self, z: Tensor, checkpoint=False, z_align: Tensor=None) -> Tensor:
         """forward pass through decoder."""
         z = self.latent_embed(self.decoder_innorm(z))
-        if self.training:
-            z = self.ApplyMatryoshkaMask(z)
+        #if self.training:
+        #    z = self.ApplyMatryoshkaMask(z)
         z = z + self.extra_token_emb
         seqtokens = self.seq_token_emb + self.decode_emb
         z = torch.concat((seqtokens.expand(z.shape[0], -1, -1), z), dim=1)
@@ -511,9 +511,7 @@ class FlowTok(nn.Module):
         )
         self.align_width = align_width
         self.z_alignnorm = nn.SyncBatchNorm(align_width, momentum=0.01, affine=False)
-        self.z_alignhead = nn.Identity() # nn.Linear(align_width, align_width)
-        self.z_alignnorm2 = nn.SyncBatchNorm(token_channels*self.unitok.extra_tokens, momentum=0.1, affine=False)
-        self.z_alignhead2 = nn.Linear(5 * align_width, self.unitok.extra_tokens * self.unitok.token_channels)
+        self.z_alignhead = nn.Linear(align_width, align_width)
         
     def freeze_everything_but_decoder(self) -> None:
         """freeze all parameters except the decoder, used for decoder fine-tuning"""
@@ -594,9 +592,10 @@ class FlowTok(nn.Module):
         pathz = alpha_t.reshape(-1, 1, 1) * z + beta_t.reshape(-1, 1, 1) * pathnoise
         velopred, align_loss3 = self.unitok.flow_forward(pathz, label, t, checkpoint, z_align1)
 
-        z_align2 = self.z_alignnorm2(self.z_alignhead2(z_align[:, :5].flatten(1, -1)))
+        #z_align2 = self.z_alignnorm2(self.z_alignhead2(z_align[:, :5].flatten(1, -1)))
+        z_align2, align_loss1_1 = self.unitok.encoder_forward(x, mask_ratio=self.mask_ratio, noise_ratio=self.noise_ratio, checkpoint=checkpoint, z_align=z_align1)
         
-        return z, pathz, pathnoise, y, velopred, (align_loss1, align_loss2, align_loss3), z_align2
+        return z, pathz, pathnoise, y, velopred, (0.5 * (align_loss1 + align_loss1_1), align_loss2, align_loss3), z_align2
     
     
     @torch.compile
@@ -634,13 +633,10 @@ class FlowTok(nn.Module):
     def tokenize(self, x: Tensor, no_reshape: bool=False) -> Tensor:
         """tokenize input image and normalize the latent tokens."""
         z, align_loss = self.unitok.encoder_forward(x, 0., 0.)
-        if no_reshape:
-            return z
-        return rearrange(z, "b (h w) c -> b c h w", h=self.seq_h)
-
+        return z
+    
     def detokenize(self, z: Tensor) -> Tensor:
         """detokenize latent representation back to image."""
-        z = rearrange(z, "b c h w -> b (h w) c")
         decoded_images, align_loss = self.unitok.decoder_forward(z)
         return torch.clamp(decoded_images * 0.5 + 0.5, 0.0, 1.0)
 
