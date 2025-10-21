@@ -242,16 +242,19 @@ class UniTok(nn.Module):
         self.width = width
 
         self.extra_tokens = extra_tokens
-        self.extra_token_emb = nn.Parameter(torch.zeros(extra_tokens, width), requires_grad=True) #zero init is better
+        self.extra_token_emb = nn.Parameter(torch.randn(extra_tokens, width), requires_grad=True)
+        nn.init.orthogonal_(self.extra_token_emb)
 
-        self.seq_token_emb = nn.Parameter(torch.randn(self.seq_len, width), requires_grad=True) #zero init is better
+        self.seq_token_emb = nn.Parameter(torch.zeros(self.seq_len, width), requires_grad=True) #zero init is better
+        # nn.Buffer(torch.zeros(self.seq_len, width), persistent=False)
+        # trainable is better
 
         self.mask_emb = nn.Parameter(torch.zeros(1, width), requires_grad=True)
         self.encode_emb = nn.Parameter(torch.zeros(1, width), requires_grad=True)
         self.decode_emb = nn.Parameter(torch.zeros(1, width), requires_grad=True)
-        self.time_emb = nn.Linear(1, width)
-        self.label_emb = nn.Embedding(num_class + 1, width)
-        nn.init.zeros_(self.label_emb.weight)
+        self.time_emb = nn.Sequential(nn.Linear(1, width), nn.SiLU(inplace=True))
+        self.label_emb = nn.Parameter(torch.zeros(num_class + 1, width), requires_grad=True)
+        # nn.init.zeros_(self.label_emb.weight)
         # nn.init.zeros_(self.time_emb.weight)
         # nn.init.zeros_(self.time_emb.bias)
 
@@ -263,7 +266,7 @@ class UniTok(nn.Module):
             nn.Linear(2*width, width)
         )
         #!!! is unknown
-        self.latent_embed = nn.Sequential(nn.Linear(self.token_channels, 2 * width), nn.SiLU(inplace=True), nn.Linear(2 * width, width, bias=False))
+        self.latent_embed = nn.Sequential(nn.Linear(self.token_channels, 2 * width), nn.LayerNorm(2*width, elementwise_affine=False), nn.SiLU(inplace=True), nn.Linear(2 * width, width, bias=False)) # nn.Linear(self.token_channels, width) #
 
         # learnable embeddings
         # scale = width**-0.5
@@ -308,7 +311,7 @@ class UniTok(nn.Module):
         
         # rotary position embedding
         head_dim = self.transformer[0].attn.head_dim
-        rope_tensor = get_rope_tensor(head_dim, self.grid_size, self.grid_size, extra_token=extra_tokens).unsqueeze(0)
+        rope_tensor = get_rope_tensor(head_dim, self.grid_size, self.grid_size, extra_token=extra_tokens).unsqueeze(0) #max_freq=8, min_freq=0.5, 
         self.rope_tensor = nn.Buffer(rope_tensor, persistent=False)
 
     def applynoise(self, img: Tensor, noise_ratio: float=0.):
@@ -401,7 +404,7 @@ class UniTok(nn.Module):
         x = self.applymask(x, mask_ratio)
         
         x = x + self.seq_token_emb
-        etokens = self.extra_token_emb + self.encode_emb
+        etokens = self.extra_token_emb + self.encode_emb + self.mask_emb
         x = torch.concat((x, etokens.expand(x.shape[0], -1, -1)), dim=1)
 
         x = self.encoder_innorm(x)
@@ -415,8 +418,8 @@ class UniTok(nn.Module):
         z = self.latent_embed(self.decoder_innorm(z))
         #if self.training:
         #    z = self.ApplyMatryoshkaMask(z)
-        z = z + self.extra_token_emb
-        seqtokens = self.seq_token_emb + self.decode_emb
+        z = z + self.extra_token_emb + self.decode_emb
+        seqtokens = self.seq_token_emb + self.mask_emb
         z = torch.concat((seqtokens.expand(z.shape[0], -1, -1), z), dim=1)
 
         z, align_loss = self.modelforward(z, checkpoint, z_align)
@@ -431,9 +434,11 @@ class UniTok(nn.Module):
         
         if self.training:
             label = self.random_label_flip(label)
-        cond = self.label_emb(label) + self.time_emb(t.reshape(-1, 1))
-        seqtokens = self.seq_token_emb + cond.unsqueeze(-2)
-        z = z + self.extra_token_emb
+        lcond = self.label_emb[label]
+        tcond = self.time_emb(t.reshape(-1, 1))
+        cond = lcond + tcond
+        seqtokens = self.seq_token_emb.expand(z.shape[0], -1, -1) + self.mask_emb
+        z = z + self.extra_token_emb + cond.unsqueeze(-2)
         z = torch.concat((seqtokens, z), dim=1)
         
         z, align_loss = self.modelforward(z, checkpoint, z_align)
@@ -567,7 +572,7 @@ class FlowTok(nn.Module):
     def pathaug(self, x):
         # x = self.maskpathaug(x)
         B, L = x.shape[0], x.shape[1]
-        ratio = torch.sigmoid(4 + 1 * torch.randn((B, L, 1), device=x.device, dtype=x.dtype))
+        ratio = torch.sigmoid(3 + 1 * torch.randn((B, L, 1), device=x.device, dtype=x.dtype))
         # ratio = torch.rand((B, L, 1), device=x.device, dtype=x.dtype)
         noise = torch.randn_like(x)
         x = ratio * x + (1-ratio) * noise
@@ -575,10 +580,13 @@ class FlowTok(nn.Module):
 
     @torch.compile
     def forward(self, x: Tensor, label: Tensor, z_align: Tensor, checkpoint: bool=False):
-        checkpoint = False #!!
+        checkpoint = True
+        # checkpoint = False #!!
         B, L = x.shape[0], z_align.shape[1]
         z_align1 = self.z_alignnorm(self.z_alignhead(z_align[:, 5:]).flatten(0, -2)).unflatten(0, (B, -1))
-        z, align_loss1 = self.unitok.encoder_forward(x, mask_ratio=self.mask_ratio, noise_ratio=self.noise_ratio, checkpoint=checkpoint, z_align=z_align1)
+        z, align_loss1 = self.unitok.encoder_forward(torch.concat((x, x), dim=0), mask_ratio=self.mask_ratio, noise_ratio=self.noise_ratio, checkpoint=checkpoint, z_align=torch.concat((z_align1, z_align1), dim=0))
+
+        z, z_align2 = z[:B], z[B:]
 
         y, align_loss2 = self.unitok.decoder_forward(
             self.pathaug(z),
@@ -593,9 +601,9 @@ class FlowTok(nn.Module):
         velopred, align_loss3 = self.unitok.flow_forward(pathz, label, t, checkpoint, z_align1)
 
         #z_align2 = self.z_alignnorm2(self.z_alignhead2(z_align[:, :5].flatten(1, -1)))
-        z_align2, align_loss1_1 = self.unitok.encoder_forward(x, mask_ratio=self.mask_ratio, noise_ratio=self.noise_ratio, checkpoint=checkpoint, z_align=z_align1)
+        # z_align2, align_loss1_1 = self.unitok.encoder_forward(x, mask_ratio=self.mask_ratio, noise_ratio=self.noise_ratio, checkpoint=checkpoint, z_align=z_align1)
         
-        return z, pathz, pathnoise, y, velopred, (0.5 * (align_loss1 + align_loss1_1), align_loss2, align_loss3), z_align2
+        return z, pathz, pathnoise, y, velopred, (align_loss1, align_loss2, align_loss3), z_align2
     
     
     @torch.compile

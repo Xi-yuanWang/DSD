@@ -158,12 +158,13 @@ class Transport:
         if not self.use_lognorm:
             if self.partitial_train is not None and th.rand(1) < self.partial_ratio:
                 t = (
-                    th.rand((x1.shape[0],)) * (self.partitial_train[1] - self.partitial_train[0])
+                    th.rand((x1.shape[0],), device=x1.device, dtype=x1.dtype) * (self.partitial_train[1] - self.partitial_train[0])
                     + self.partitial_train[0]
                 )
             else:
-                t = th.rand((x1.shape[0],)) * (t1 - t0) + t0
+                t = th.rand((x1.shape[0],), device=x1.device, dtype=x1.dtype) * (t1 - t0) + t0
         else:
+            raise NotImplementedError
             # random < partial_ratio, then sample from the partial range
             if not self.shift_lg:
                 if self.partitial_train is not None and th.rand(1) < self.partial_ratio:

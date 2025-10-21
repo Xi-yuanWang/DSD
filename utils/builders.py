@@ -519,8 +519,13 @@ def create_optimizer_and_scaler(args, model, print_trainable_params=False):
         exclude = lambda name, p: False
 
     named_parameters = list(model.named_parameters())
-    no_decay_list = [p for n, p in named_parameters if exclude(n, p) and p.requires_grad]
-    rest_params = [p for n, p in named_parameters if not exclude(n, p) and p.requires_grad]
+    is_muon = lambda name: "weight" in name and ("transformer" in name or "align" in name or "latent" in name)
+    muon_list = [p for n, p in named_parameters if is_muon(n) and p.requires_grad]
+    for n, p in named_parameters:
+        if is_muon(n) and p.requires_grad:
+            print("===", n)
+    # no_decay_list = [p for n, p in named_parameters if (not ("weight" in n)) and exclude(n, p) and p.requires_grad]
+    rest_params = [p for n, p in named_parameters if not is_muon(n) and p.requires_grad]
     eff_batch_size = args.batch_size * args.world_size
 
     if args.lr is None:
@@ -531,8 +536,11 @@ def create_optimizer_and_scaler(args, model, print_trainable_params=False):
     logger.info(f"effective batch size: {eff_batch_size}")
     logger.info(f"training with {args.world_size} gpus")
     logger.info(f"weight_decay: {args.weight_decay} on {len(rest_params)} weight tensors")
-    logger.info(f"no_decay: {len(no_decay_list)} weight tensors")
+    # logger.info(f"no_decay: {len(no_decay_list)} weight tensors")
 
+    from utils.muon import Muon
+
+    '''
     optimizer = torch.optim.AdamW(
         [
             {"params": no_decay_list, "weight_decay": 0.0},
@@ -541,6 +549,8 @@ def create_optimizer_and_scaler(args, model, print_trainable_params=False):
         lr=args.lr,
         betas=(args.beta1, args.beta2),
     )
+    '''
+    optimizer = Muon(args.lr, args.weight_decay, muon_params=muon_list, adamw_params=rest_params)
     logger.info(f"Optimizer = {str(optimizer)}")
     if print_trainable_params:
         logger.info("trainable parameters:")
@@ -548,7 +558,7 @@ def create_optimizer_and_scaler(args, model, print_trainable_params=False):
             if param.requires_grad:
                 logger.info(f"\t{name}")
 
-    loss_scaler = NativeScalerWithGradNormCount()
+    loss_scaler = NativeScalerWithGradNormCount(enabled=False)
     logger.info(f"Loss Scaler = {str(loss_scaler)}")
     return optimizer, loss_scaler
 
