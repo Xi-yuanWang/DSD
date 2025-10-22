@@ -3,6 +3,9 @@ hf download facebook/dinov2-base --local-dir ./dinov2-base
 
 hf download --token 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 facebook/dinov3-vitb16-pretrain-lvd1689m --local-dir ./dinov3-vitb16-pretrain-lvd1689m
 hf download --token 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 facebook/dinov3-vits16plus-pretrain-lvd1689m --local-dir ./dinov3-vits16plus-pretrain-lvd1689m
+facebook/dinov3-convnext-small-pretrain-lvd1689m
+facebook/dinov3-convnext-tiny-pretrain-lvd1689m
+hf download --token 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 facebook/dinov3-convnext-tiny-pretrain-lvd1689m --local-dir ./dinov3-convnext-tiny-pretrain-lvd1689m
 One also adds a [CLS] token to the beginning of a sequence to use it for classification tasks. One also adds absolute position embeddings before feeding the sequence to the layers of the Transformer encoder.
 '''
 from transformers import pipeline

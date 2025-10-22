@@ -158,7 +158,7 @@ def create_val_dataloader(args):
     )
     dataset_val = ListDataset(
         args.data_path.replace("train", "val"),
-        data_list="data/val.txt",
+        data_list="data/val.d.txt",
         transform=transform_val,
         loader_name="img_loader",
         return_label=False,
@@ -194,13 +194,13 @@ def create_vis_dataloader(args):
         ]
     )
     dataset_vis = ListDataset(
-        args.data_path,
-        data_list="data/train.txt",
+        args.data_path.replace("train", "val"),
+        data_list="data/val.d.txt",
         transform=transform_val,
         loader_name="img_loader",
         return_label=False,
         return_index=True,
-        class_of_interest=args.class_of_interest,
+        should_flip=True,
     )
     sampler_vis = torch.utils.data.DistributedSampler(
         dataset_vis,
