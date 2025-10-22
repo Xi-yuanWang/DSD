@@ -203,6 +203,17 @@ def btloss(x: Tensor, y: Tensor, neg_weight: float=10.):
     nondiagcov = cov.flatten()[1:].reshape(D-1, D+1)[:, :-1]
     return (1-diagcov).square().mean() + neg_weight * 0.5 * (D**0.5) * (nondiagcov.square().mean())# + 0.1 * (1 - F.cosine_similarity(x, y, dim=-1).mean())
 
+# modified from vavae
+def vfloss(x: Tensor, y: Tensor, cos_margin: float=0.5, distmat_margin: float=0.25):
+    z_norm = F.normalize(x, dim=-1)
+    aux_feature_norm = F.normalize(y, dim=-1)
+    z_cos_sim = z_norm @ z_norm.transpose(1, 2)
+    aux_feature_cos_sim = aux_feature_norm @ aux_feature_norm.transpose(1, 2)
+    diff = torch.abs(z_cos_sim - aux_feature_cos_sim)
+    vf_loss_1 = F.relu(diff-distmat_margin).mean()
+    vf_loss_2 = F.relu(1 - cos_margin - F.cosine_similarity(z_norm, aux_feature_norm, dim=-1)).mean()
+    vf_loss = vf_loss_1 + vf_loss_2
+    return vf_loss
 # ================================
 # Encoder and Decoder
 # ================================
@@ -242,7 +253,7 @@ class UniTok(nn.Module):
         self.width = width
 
         self.extra_tokens = extra_tokens
-        self.extra_token_emb = nn.Parameter(torch.randn(extra_tokens, width), requires_grad=True)
+        self.extra_token_emb = nn.Parameter((width**-0.5) * torch.randn(extra_tokens, width), requires_grad=True)
         nn.init.orthogonal_(self.extra_token_emb)
 
         self.seq_token_emb = nn.Parameter(torch.zeros(self.seq_len, width), requires_grad=True) #zero init is better
@@ -311,7 +322,7 @@ class UniTok(nn.Module):
         
         # rotary position embedding
         head_dim = self.transformer[0].attn.head_dim
-        rope_tensor = get_rope_tensor(head_dim, self.grid_size, self.grid_size, extra_token=extra_tokens).unsqueeze(0) #max_freq=8, min_freq=0.5, 
+        rope_tensor = get_rope_tensor(head_dim, self.grid_size, self.grid_size, max_freq=(self.grid_size - 1)/2, min_freq=0.1, extra_token=extra_tokens).unsqueeze(0) #max_freq=8, min_freq=0.5, 
         self.rope_tensor = nn.Buffer(rope_tensor, persistent=False)
 
     def applynoise(self, img: Tensor, noise_ratio: float=0.):
@@ -410,7 +421,7 @@ class UniTok(nn.Module):
         x = self.encoder_innorm(x)
         x = self.head_modelforward(x, checkpoint, "enc")
         x, align_loss = self.modelforward(x, checkpoint, z_align)
-        x = x[:, -self.extra_tokens:]
+        x = x[:, -self.extra_tokens:] - self.extra_token_emb
         return self.latent_head(x), align_loss
 
     def decoder_forward(self, z: Tensor, checkpoint=False, z_align: Tensor=None) -> Tensor:
@@ -424,7 +435,7 @@ class UniTok(nn.Module):
 
         z, align_loss = self.modelforward(z, checkpoint, z_align)
         z = self.head_modelforward(z, checkpoint, "dec")
-        z = z[:, :-self.extra_tokens]
+        z = z[:, :-self.extra_tokens] - self.seq_token_emb
         return self.img_head(z), align_loss
                 
     def flow_forward(self, z: Tensor, label: Tensor, t: Tensor, checkpoint=False, z_align: Tensor=None) -> Tensor:
@@ -443,7 +454,7 @@ class UniTok(nn.Module):
         
         z, align_loss = self.modelforward(z, checkpoint, z_align)
         z = self.head_modelforward(z, checkpoint, "dif", cond)
-        z = z[:, -self.extra_tokens:]
+        z = z[:, -self.extra_tokens:] - self.extra_token_emb
 
         affine_s, affine_o, affine_s1 = self.diffusion_headaffine(cond).split(self.width, dim=-1)
         
@@ -572,7 +583,7 @@ class FlowTok(nn.Module):
     def pathaug(self, x):
         # x = self.maskpathaug(x)
         B, L = x.shape[0], x.shape[1]
-        ratio = torch.sigmoid(3 + 1 * torch.randn((B, L, 1), device=x.device, dtype=x.dtype))
+        ratio = torch.sigmoid(4 + 1 * torch.randn((B, L, 1), device=x.device, dtype=x.dtype))
         # ratio = torch.rand((B, L, 1), device=x.device, dtype=x.dtype)
         noise = torch.randn_like(x)
         x = ratio * x + (1-ratio) * noise

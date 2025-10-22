@@ -519,7 +519,7 @@ def create_optimizer_and_scaler(args, model, print_trainable_params=False):
         exclude = lambda name, p: False
 
     named_parameters = list(model.named_parameters())
-    is_muon = lambda name: "weight" in name and ("transformer" in name or "align" in name or "latent" in name)
+    is_muon = lambda name: "weight" in name and ("transformer" in name)# or "latent" in name) # or "align" in name #  
     muon_list = [p for n, p in named_parameters if is_muon(n) and p.requires_grad]
     for n, p in named_parameters:
         if is_muon(n) and p.requires_grad:
