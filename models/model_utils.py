@@ -2,7 +2,7 @@
 # model size configurations
 SIZE_DICT = {
     "small": {"width": 512, "layers": 8, "heads": 8},
-    "smallplus": {"width": 384, "layers": 12, "heads": 6},
+    "smallplus": {"width": 512, "layers": 12, "heads": 8},
     "middle": {"width": 768, "layers": 8, "heads": 12},
     "base": {"width": 768, "layers": 12, "heads": 12},
     "large": {"width": 1024, "layers": 24, "heads": 16},
