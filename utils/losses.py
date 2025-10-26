@@ -358,9 +358,8 @@ class PerceptualLoss(torch.nn.Module):
             inputs_norm = (inputs - self.imagenet_mean) / self.imagenet_std
             pred_norm = (pred - self.imagenet_mean) / self.imagenet_std
 
-            input_feats, pred_feats = self.dinov3_model(inputs_norm).last_hidden_state.flatten(1, -1), self.dinov3_model(pred_norm).last_hidden_state.flatten(1, -1) # 
-            dino_loss = F.mse_loss(input_feats, pred_feats, reduction="mean")
-            dino_loss += 1 - F.cosine_similarity(input_feats, pred_feats, dim=-1).mean()
+            input_feats, pred_feats = self.dinov3_model(inputs_norm).last_hidden_state[:, 5:], self.dinov3_model(pred_norm).last_hidden_state[:, 5:] # 
+            dino_loss = 1 - F.cosine_similarity(input_feats, pred_feats, dim=-1).mean()
             loss = dino_loss
             num_losses = 1
 

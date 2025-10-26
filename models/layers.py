@@ -438,7 +438,7 @@ class TimestepEmbedder(nn.Module):
         super().__init__()
         self.mlp = nn.Sequential(
             nn.Linear(frequency_embedding_size, hidden_size, bias=bias),
-            nn.SiLU(),
+            nn.SiLU(inplace=True),
             nn.Linear(hidden_size, hidden_size, bias=bias),
         )
         self.frequency_embedding_size = frequency_embedding_size

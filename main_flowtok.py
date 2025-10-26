@@ -63,10 +63,11 @@ def main(args: argparse.Namespace) -> int:
     dinov3_model = AutoModel.from_pretrained(args.dino_path).cuda()
     for p in dinov3_model.parameters():
         p.requires_grad_(False)
+    dinov3_model = torch.compile(dinov3_model)
 
     # setup distributed training
     if distributed.is_enabled():
-        model = torch.nn.parallel.DistributedDataParallel(model, find_unused_parameters=True, static_graph=True)
+        model = torch.nn.parallel.DistributedDataParallel(model, find_unused_parameters=True)# , static_graph=True)
         loss_fn = torch.nn.parallel.DistributedDataParallel(loss_fn, find_unused_parameters=True)
 
     # get models without DDP wrapper
