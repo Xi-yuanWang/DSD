@@ -95,14 +95,17 @@ class SimpleEMAModelNew:
             self.ema_params[name] = param
 
     @torch.inference_mode()
-    def step(self, model: torch.nn.Module):
+    def step(self, model: torch.nn.Module, decay: float=None):
         """update EMA parameters with current model parameters."""
         if isinstance(model, torch.nn.parallel.DistributedDataParallel):
             model = model.module
 
+        if decay is None:
+            decay = self.decay
+
         for name, param in model.named_parameters():
             if param.requires_grad:
-                self.ema_params[name].mul_(self.decay).add_(param, alpha=1 - self.decay)
+                self.ema_params[name].mul_(decay).add_(param, alpha=1 - decay)
 
     def copy_to(self, model: torch.nn.Module) -> None:
         """copy current averaged parameters into given model."""

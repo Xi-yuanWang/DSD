@@ -686,3 +686,23 @@ def rotate_half(x):
     x1, x2 = x.unbind(dim=-1)
     x = torch.stack((-x2, x1), dim=-1)
     return rearrange(x, "... d r -> ... (d r)")
+
+
+
+class DropPath(nn.Module):
+    """Drop paths (Stochastic Depth) per sample  (when applied in main path of residual blocks).
+    From https://github.com/bytedance/1d-tokenizer/modeling/modules/blocks.py
+    """
+    def __init__(self, drop_prob=None):
+        super(DropPath, self).__init__()
+        self.drop_prob = drop_prob
+
+    def forward(self, x: torch.Tensor):
+        if self.drop_prob == 0. or not self.training:
+            return x
+        keep_prob = 1 - self.drop_prob
+        shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+        random_tensor: torch.Tensor = keep_prob + torch.rand(shape, dtype=x.dtype, device=x.device)
+        random_tensor = random_tensor.floor_() / keep_prob
+        output = x * random_tensor
+        return output
