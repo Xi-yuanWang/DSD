@@ -1410,7 +1410,7 @@ def train_one_epoch_flowtok(
             with torch.no_grad():
                 direct_z = ema_model.forward(x, label=data_dict["label"], z_align=z_dinov3, checkpoint=True, contain_img=0., enc_only=True)
             
-            z, pathz, pathnoise, y, velopred, (align_loss1, align_loss3), z_align2, (rec_img1, rec_z3, cls_pred) = model(x, label=data_dict["label"], z_align=z_dinov3, checkpoint=True, contain_img=0.3**frac_epoch)
+            z, pathz, pathnoise, y, velopred, (align_loss1, align_loss3), z_align2, (rec_img1, rec_z3, cls_pred) = model(x, label=data_dict["label"], z_align=z_dinov3, checkpoint=True, contain_img=min(0.3**(frac_epoch-5), 0.5))
             if True:# args.no_perturb:
                 z_nonoise = z
             else:
@@ -1492,7 +1492,7 @@ def train_one_epoch_flowtok(
         grad_norm = loss_scaler(loss, optimizer, args.grad_clip, model.parameters())
 
         # update ema model
-        ema_model.step(model, decay=min(1-(1-args.ema_rate) ** (frac_epoch/3), args.ema_rate))
+        ema_model.step(model, decay=min(1-(1-args.ema_rate) ** (frac_epoch/20), args.ema_rate))
 
         # train discriminator if needed
         discriminator_logs = {}
@@ -1647,6 +1647,7 @@ def visualize_tokenizer(
         if dist.is_main_process():
             to_zip = [original_images]
             to_zip.append(reconstructed_images)
+            print("vis loss", (original_images - reconstructed_images).square().mean().item())
             interleaved_images = torch.cat(
                 [torch.stack(tensors, dim=0) for tensors in zip(*to_zip)],
                 dim=0,
