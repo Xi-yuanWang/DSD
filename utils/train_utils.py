@@ -1386,8 +1386,6 @@ def train_one_epoch_flowtok(
         calib_global_step = int(frac_epoch * 1000)
         x = data_dict["img"]
 
-        
-
         x_aug = data_dict["img_aug"]
 
         optimizer.zero_grad(set_to_none=True)
@@ -1397,6 +1395,7 @@ def train_one_epoch_flowtok(
         misc.adjust_learning_rate(optimizer, frac_epoch, args)
         misc.adjust_learning_rate(discriminator_optimizer, frac_epoch, args)
 
+        WARMUP_EPOCH = 15
         # Forward pass and generator loss
         with torch.autocast("cuda", dtype=torch.bfloat16):
             if args.align_layers > 0:
@@ -1460,7 +1459,7 @@ def train_one_epoch_flowtok(
             loss, tloss_dict = loss_fn(targets, reconstructions, None, epoch, "generator")
             loss_dict.update(tloss_dict)
             
-            diff_weight = max(0, min(0.5 * frac_epoch - 20, 1)) * args.diff_weight 
+            diff_weight = max(0, min(0.5 * (frac_epoch - WARMUP_EPOCH), 1)) * args.diff_weight 
 
             loss = loss + 0.05 * loss_dict["cls_loss"]
             loss = loss + 0.25 * args.reconstruction_weight * loss_dict["rec_aux1"]
@@ -1492,7 +1491,7 @@ def train_one_epoch_flowtok(
         grad_norm = loss_scaler(loss, optimizer, args.grad_clip, model.parameters())
 
         # update ema model
-        ema_model.step(model, decay=min(1-(1-args.ema_rate) ** (frac_epoch/20), args.ema_rate))
+        ema_model.step(model, decay=min(1-(1-args.ema_rate) ** (frac_epoch/WARMUP_EPOCH), args.ema_rate))
 
         # train discriminator if needed
         discriminator_logs = {}
