@@ -1395,7 +1395,7 @@ def train_one_epoch_flowtok(
         misc.adjust_learning_rate(optimizer, frac_epoch, args)
         misc.adjust_learning_rate(discriminator_optimizer, frac_epoch, args)
 
-        WARMUP_EPOCH = 15
+        WARMUP_EPOCH = 10
         # Forward pass and generator loss
         with torch.autocast("cuda", dtype=torch.bfloat16):
             if args.align_layers > 0:
@@ -1407,9 +1407,9 @@ def train_one_epoch_flowtok(
                 z_dinov3 = None
             
             with torch.no_grad():
-                direct_z = ema_model.forward(x, label=data_dict["label"], z_align=z_dinov3, checkpoint=True, contain_img=0., enc_only=True)
+                direct_z, enc_z = ema_model.forward(x, label=data_dict["label"], z_align=z_dinov3, checkpoint=True, contain_img=0., enc_only=True)
             
-            z, pathz, pathnoise, y, velopred, (align_loss1, align_loss3), z_align2, (rec_img1, rec_z3, cls_pred) = model(x, label=data_dict["label"], z_align=z_dinov3, checkpoint=True, contain_img=min(0.3**(frac_epoch-5), 0.5))
+            z, t, pathnoise, y, velopred, (align_loss1, align_loss3), z_align2, (rec_img1, rec_z3, cls_pred), dec_z = model(x, label=data_dict["label"], z_align=z_dinov3, checkpoint=True, contain_img=min(0.3**(frac_epoch-5), 0.5))
             if True:# args.no_perturb:
                 z_nonoise = z
             else:
@@ -1452,9 +1452,9 @@ def train_one_epoch_flowtok(
                 "rec_aux1": (rec_img1 - x).square().mean(),
                 # "rec_aux2": 1 - torch.cosine_similarity(rec_z, z_align2, dim=-1).mean(),
                 # "rec_aux3": (rec_img3 - x).square().mean(),
-                "rec_auxz3": (rec_z3 - direct_z).square().mean() 
+                "enc_dec_align": 1 - F.cosine_similarity(enc_z, dec_z, dim=-1).mean(),
+                "rec_auxz3": ((rec_z3 - direct_z)).square().mean() # *(0.415/(1-t).reshape(-1, 1, 1).clamp_min(0.1)), multiply 1/(1-t) also lead to collapse
                 #self consistency is useful, see v20 #1 - torch.cosine_similarity(rec_z3, grad_leak(z_align2, args.diff_leak), dim=-1).mean(),
-
                 })
             loss, tloss_dict = loss_fn(targets, reconstructions, None, epoch, "generator")
             loss_dict.update(tloss_dict)
@@ -1464,6 +1464,7 @@ def train_one_epoch_flowtok(
             loss = loss + 0.05 * loss_dict["cls_loss"]
             loss = loss + 0.25 * args.reconstruction_weight * loss_dict["rec_aux1"]
             #loss = loss + loss_dict["rec_aux2"] 
+            loss = loss +  args.denoise_weight * loss_dict["enc_dec_align"]
             loss = loss +  args.denoise_weight * loss_dict["rec_auxz3"]
             # loss = loss + args.reconstruction_weight * 0.25 * loss_dict["rec_aux3"]
             loss = loss + args.cos_weight * loss_dict["reconstruction_cos"]
