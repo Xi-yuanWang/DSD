@@ -220,6 +220,8 @@ def vfloss(x: Tensor, y: Tensor, cos_margin: float=0.4, distmat_margin: float=0.
 # Encoder and Decoder
 # ================================
 
+def grad_leak(x, ratio: float=1e-4):
+    return ratio * x + (1-ratio) * x.detach() 
 
 class UniTok(nn.Module):
     """vision Transformer encoder with masked autoencoding capability."""
@@ -388,7 +390,7 @@ class UniTok(nn.Module):
             return x, align_loss, midx
         return x, None, midx
     
-    def encoder_forward(self, x: Tensor, mask_ratio: float = 0., noise_ratio: float=0., checkpoint: bool=False, z_align: Tensor=None, label: Tensor=None, contain_img: float=0.):
+    def encoder_forward(self, x: Tensor, mask_ratio: float = 0., noise_ratio: float=0., checkpoint: bool=False, z_align: Tensor=None, label: Tensor=None):
         """forward pass through encoder."""
         if label is None:
             label = self.default_label(x)
@@ -419,7 +421,7 @@ class UniTok(nn.Module):
         ret, rec_z1, rec_img, align_loss, midz = self.flow_forward(self.decoder_innorm(z), label, t, checkpoint, z_align)
         return rec_img, rec_z1, align_loss, midz
                 
-    def flow_forward(self, z: Tensor, label: Tensor, t: Tensor, checkpoint=False, z_align: Tensor=None, mask_ratio: float=0., contain_img: float=0.):
+    def flow_forward(self, z: Tensor, label: Tensor, t: Tensor, checkpoint=False, z_align: Tensor=None, mask_ratio: float=0.):
         """forward pass through decoder."""
         z0 = z
         z = self.applymask(self.latent_embed(z), mask_ratio)
@@ -440,8 +442,8 @@ class UniTok(nn.Module):
         midz = midz[:, :- self.anchor_tokens]
         z2 = z[:, :- self.anchor_tokens]
 
-        affine_s, affine_o, affine_s1 = self.diffusion_headaffine(cond).split(self.width, dim=-1)
-        ret = self.diffusion_head((1+affine_s.unsqueeze(1)) * z2 + affine_o.unsqueeze(1)) + affine_s1.unsqueeze(1) * z0
+        affine_s, affine_o, affine_s1 = self.diffusion_headaffine(grad_leak(cond)).split(self.width, dim=-1)
+        ret = self.diffusion_head((1+affine_s.unsqueeze(1)) * grad_leak(z2) + affine_o.unsqueeze(1)) + affine_s1.unsqueeze(1) * grad_leak(z0)
         # ret = (2 ** 0.5) * self.diffusion_outnorm(ret)
         if z_align is not None:
             return ret, self.latent_head_rebuild(z2), self.img_head(z2), align_loss, midz
@@ -577,10 +579,9 @@ class FlowTok(nn.Module):
         return x
 
     # @torch.compile
-    def forward(self, x: Tensor, label: Tensor, z_align: Tensor, checkpoint: bool=False, contain_img: float=0., enc_only: bool=False):
+    def forward(self, x: Tensor, label: Tensor, z_align: Tensor, checkpoint: bool=False, enc_only: bool=False):
         if enc_only:
-            ret  = self.unitok.encoder_forward(x, mask_ratio=0., noise_ratio=0., checkpoint=False, z_align=None, label=None, contain_img=0.)
-            z, enc_z = ret[0], ret[-1]
+            z, rec_img1, align_loss1, enc_z = self.unitok.encoder_forward(x, mask_ratio=0., noise_ratio=0., checkpoint=False, z_align=None, label=None)
             return z, enc_z
 
         checkpoint = True
@@ -591,7 +592,7 @@ class FlowTok(nn.Module):
         else:
             z_align1 = self.z_alignnorm(self.z_alignhead(z_align[:, 5:]).flatten(0, -2)).unflatten(0, (B, -1))
         
-        z, rec_img1, align_loss1, enc_z = self.unitok.encoder_forward(x, mask_ratio=self.mask_ratio, noise_ratio=self.noise_ratio, checkpoint=checkpoint, z_align=z_align1, label=None, contain_img=contain_img)
+        z, rec_img1, align_loss1, enc_z = self.unitok.encoder_forward(x, mask_ratio=self.mask_ratio, noise_ratio=self.noise_ratio, checkpoint=checkpoint, z_align=z_align1, label=None)
 
         z = z
         
@@ -600,7 +601,7 @@ class FlowTok(nn.Module):
         alpha_t = t 
         beta_t = 1 - t
         pathz = alpha_t.reshape(-1, 1, 1) * z + beta_t.reshape(-1, 1, 1) * pathnoise
-        velopred, rec_z3, y, align_loss3, dec_z = self.unitok.flow_forward(pathz, label, t, checkpoint, z_align1, mask_ratio=0., contain_img=contain_img)
+        velopred, rec_z3, y, align_loss3, dec_z = self.unitok.flow_forward(pathz, label, t, checkpoint, z_align1, mask_ratio=0.)
 
         cls_pred = self.unitok.cls_head(pathz)
         dec_z, z_align2 = self.linmid(dec_z), self.vfhead(dec_z)
@@ -653,7 +654,7 @@ def FlowTok_BS(**kwargs) -> FlowTok:
 
 
 def FlowTok_BB(**kwargs) -> FlowTok:
-    return FlowTok(vit_enc_model_size="base", vit_dec_model_size="base", align_width=384, **kwargs)
+    return FlowTok(vit_enc_model_size="base", vit_dec_model_size="base", align_width=768, **kwargs)
 
 
 def FlowTok_BL(**kwargs) -> FlowTok:

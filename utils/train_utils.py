@@ -1397,7 +1397,7 @@ def train_one_epoch_flowtok(
         misc.adjust_learning_rate(optimizer, frac_epoch, args)
         misc.adjust_learning_rate(discriminator_optimizer, frac_epoch, args)
 
-        WARMUP_EPOCH = 30
+        WARMUP_EPOCH = 10
         # Forward pass and generator loss
         with torch.autocast("cuda", dtype=torch.bfloat16):
             if True:
@@ -1409,9 +1409,9 @@ def train_one_epoch_flowtok(
                 z_dinov3 = None
             
             with torch.no_grad():
-                direct_z, enc_z = ema_model.forward(x, label=data_dict["label"], z_align=z_dinov3, checkpoint=True, contain_img=0., enc_only=True)
+                direct_z, enc_z = ema_model.forward(x, label=data_dict["label"], z_align=z_dinov3, checkpoint=True, enc_only=True)
             
-            z, t, pathnoise, y, velopred, (align_loss1, align_loss3), z_align2, (rec_img1, rec_z3, cls_pred), dec_z = model(x_aug, label=data_dict["label"], z_align=None, checkpoint=True, contain_img=min(0.3**(frac_epoch-5), 0.5))
+            z, t, pathnoise, y, velopred, (align_loss1, align_loss3), z_align2, (rec_img1, rec_z3, cls_pred), dec_z = model(x_aug, label=data_dict["label"], z_align=None, checkpoint=True)
             if True:# args.no_perturb:
                 z_nonoise = z
             else:
@@ -1471,7 +1471,7 @@ def train_one_epoch_flowtok(
             loss = loss + 0.01 * loss_dict["cls_loss"]
             loss = loss + 4 * loss_dict["rec_aux1"]
             #loss = loss + loss_dict["rec_aux2"] 
-            loss = loss +  args.denoise_weight * loss_dict["enc_dec_align"]
+            loss = loss +  loss_dict["enc_dec_align"] # args.denoise_weight
             loss = loss +  args.denoise_weight * loss_dict["rec_auxz3"]
             # loss = loss + args.reconstruction_weight * 0.25 * loss_dict["rec_aux3"]
             loss = loss + args.cos_weight * loss_dict["reconstruction_cos"]
