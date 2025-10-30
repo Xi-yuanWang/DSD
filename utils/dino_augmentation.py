@@ -13,10 +13,7 @@ class GaussianBlur(v2.RandomApply):
 
 color_jittering = v2.Compose(
             [
-                v2.RandomApply(
-                    [v2.ColorJitter(brightness=0.4, contrast=0.4, saturation=0.2, hue=0.1)],
-                    p=0.8,
-                ),
+                v2.RandomApply([v2.ColorJitter(brightness=0.4, contrast=0.4, saturation=0.2, hue=0.1)], p=0.8,),
                 v2.RandomGrayscale(p=0.2),
             ]
         )
@@ -26,7 +23,7 @@ global_transfo1_extra = GaussianBlur(p=1.0)
 global_transfo2_extra = v2.Compose(
             [
                 GaussianBlur(p=0.1),
-                v2.RandomSolarize(threshold=128, p=0.2),
+                v2.RandomSolarize(threshold=0.5, p=0.2),
             ]
         )
 
@@ -39,10 +36,26 @@ normalize = v2.Compose(
             ]
         )
 
-crop = v2.RandomResizedCrop(
+crop1 = v2.RandomResizedCrop(
                     256,
-                    scale=(0.32, 1.0),
+                    scale=(0.7, 1.0),
                     interpolation=v2.InterpolationMode.BICUBIC,
                 )
 
-DinoAug = v2.Compose(crop, color_jittering, global_transfo2_extra)
+crop2 = v2.RandomResizedCrop(
+                    256,
+                    scale=(0.7, 1.0),
+                    interpolation=v2.InterpolationMode.BICUBIC,
+                )
+
+from functools import partial
+DinoCrop = v2.Compose([
+    crop1,
+    partial(torch.clamp, min=0., max=1.),
+])
+DinoAug = v2.Compose([
+    # crop2,
+    partial(torch.clamp, min=0., max=1.),
+    color_jittering, # need input in [0, 1] strictly, produce nan otherwise.
+    local_transfo_extra
+    ])

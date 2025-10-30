@@ -329,7 +329,6 @@ class UniTok(nn.Module):
         #nn.init.zeros_(self.img_head[-1].weight)
         #nn.init.zeros_(self.img_head[-1].bias)
         
-        self.linmid = nn.Linear(width, width)
 
         # rotary position embedding
         head_dim = self.transformer[0].attn.head_dim
@@ -438,7 +437,7 @@ class UniTok(nn.Module):
         z = torch.concat((seqtokens, atokens), dim=1)
         
         z, align_loss, midz = self.modelforward(z, checkpoint, z_align, mididx=1)
-        midz = self.linmid(midz[:, :- self.anchor_tokens])
+        midz = midz[:, :- self.anchor_tokens]
         z2 = z[:, :- self.anchor_tokens]
 
         affine_s, affine_o, affine_s1 = self.diffusion_headaffine(cond).split(self.width, dim=-1)
@@ -504,7 +503,7 @@ class FlowTok(nn.Module):
         params_M = sum(p.numel() for p in self.parameters() if p.requires_grad) / 1e6
         logger.info(f"[FlowTok] params: {params_M:.2f}M")
 
-        self.transport = create_transport("Linear", "velocity", use_cosine_loss=True, use_lognorm=False)
+        self.transport = create_transport("Linear", "velocity", use_cosine_loss=True, use_lognorm=True)
         self.sampler = Sampler(self.transport)
         self.sample_fn = self.sampler.sample_ode(
             sampling_method="euler",
@@ -514,6 +513,8 @@ class FlowTok(nn.Module):
         self.align_width = align_width
         self.z_alignnorm = nn.Identity()# nn.SyncBatchNorm(align_width, momentum=0.01, affine=False)
         self.z_alignhead = nn.Identity()# nn.Linear(align_width, align_width)
+        self.vfhead = nn.Linear(self.unitok.width, align_width)
+        self.linmid = nn.Linear(self.unitok.width, self.unitok.width)
         
     def freeze_everything_but_decoder(self) -> None:
         """freeze all parameters except the decoder, used for decoder fine-tuning"""
@@ -592,7 +593,7 @@ class FlowTok(nn.Module):
         
         z, rec_img1, align_loss1, enc_z = self.unitok.encoder_forward(x, mask_ratio=self.mask_ratio, noise_ratio=self.noise_ratio, checkpoint=checkpoint, z_align=z_align1, label=None, contain_img=contain_img)
 
-        z, z_align2 = z, z
+        z = z
         
         t, pathnoise, _ = self.transport.sample(z)
         t = t.to(z)
@@ -602,6 +603,7 @@ class FlowTok(nn.Module):
         velopred, rec_z3, y, align_loss3, dec_z = self.unitok.flow_forward(pathz, label, t, checkpoint, z_align1, mask_ratio=0., contain_img=contain_img)
 
         cls_pred = self.unitok.cls_head(pathz)
+        dec_z, z_align2 = self.linmid(dec_z), self.vfhead(dec_z)
         return z, t, pathnoise, y, velopred, (align_loss1, align_loss3), z_align2, (rec_img1, rec_z3, cls_pred), dec_z
     
     def velocity(self, x, t, y):

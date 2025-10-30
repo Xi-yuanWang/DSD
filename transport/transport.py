@@ -164,10 +164,10 @@ class Transport:
             else:
                 t = th.rand((x1.shape[0],), device=x1.device, dtype=x1.dtype) * (t1 - t0) + t0
         else:
-            raise NotImplementedError
             # random < partial_ratio, then sample from the partial range
             if not self.shift_lg:
                 if self.partitial_train is not None and th.rand(1) < self.partial_ratio:
+                    raise NotImplementedError
                     t = self.sample_in_range(
                         0,
                         1,
@@ -176,8 +176,10 @@ class Transport:
                         range_max=self.partitial_train[1],
                     )
                 else:
-                    t = self.sample_logit_normal(0, 1, size=x1.shape[0]) * (t1 - t0) + t0
+                    # self.sample_logit_normal(0, 1, size=x1.shape[0])
+                    t = torch.sigmoid(torch.randn((x1.shape[0],), device=x1.device, dtype=x1.dtype)) * (t1 - t0) + t0
             else:
+                raise NotImplementedError
                 assert (
                     self.partitial_train is None
                 ), "Shifted lognormal distribution is not compatible with partial training"
