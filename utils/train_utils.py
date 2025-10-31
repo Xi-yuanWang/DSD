@@ -1443,8 +1443,10 @@ def train_one_epoch_flowtok(
             loss_dict["vf_align"] = 1 - F.cosine_similarity(z_align2, z_dinov3[:, 5:], dim=-1).mean()
 
             tmpt = t.clamp(min=0.01, max=0.99)
-            recon_time_weight = (2*3.14)**0.5 * tmpt * (1-tmpt) * torch.exp(0.5 * torch.log(tmpt/(1-tmpt)).square())
-            recon_time_weight = 2 * t * recon_time_weight
+            inv_t_distribution = 1/(0.1 + 0.9 * (2*3.14)**(-0.5) / (tmpt * (1-tmpt)) * torch.exp(-0.5 * torch.log(tmpt/(1-tmpt)).square()))
+            recon_time_weight = 2*t # * inv_t_distribution
+            diff_time_weight = 2*t #(1/(1 - t.clamp_max(0.95))).square()
+
             cov_neg = (cov_nondiag).square()
             cov_pos = (1-cov_diag).square()
             loss_dict.update({
@@ -1459,7 +1461,7 @@ def train_one_epoch_flowtok(
                 "reconstruction_l2_weighted": ((targets-reconstructions).square().flatten(1, -1).mean(dim=-1) * recon_time_weight).mean(),
                 "rec_aux1": (rec_img1 - x_aug).square().mean(),
                 "enc_dec_align": 1 - F.cosine_similarity(enc_z, dec_z, dim=-1).mean(),
-                "rec_auxz3": ((rec_z3 - direct_z)).square().mean() # *(0.415/(1-t).reshape(-1, 1, 1).clamp_min(0.1)), multiply 1/(1-t) also lead to collapse
+                "rec_auxz3": ((rec_z3 - direct_z).square().flatten(1, -1).mean(dim=-1) * diff_time_weight).mean()
                 })
             loss, tloss_dict = loss_fn(targets, reconstructions, None, epoch, "generator")
             loss_dict.update(tloss_dict)

@@ -177,10 +177,10 @@ class Transport:
                     )
                 else:
                     # self.sample_logit_normal(0, 1, size=x1.shape[0])
-                    t = torch.sigmoid(torch.randn((x1.shape[0],), device=x1.device, dtype=x1.dtype)) * (t1 - t0) + t0
-                    # t_lognorm = torch.sigmoid(torch.randn((x1.shape[0],), device=x1.device, dtype=x1.dtype)) * (t1 - t0) + t0
-                    # t_uni = th.rand((x1.shape[0],), device=x1.device, dtype=x1.dtype) * (t1 - t0) + t0
-                    # t = torch.where(torch.rand_like(t_lognorm) < 0.9, t_lognorm, t_uni)
+                    # t = torch.sigmoid(torch.randn((x1.shape[0],), device=x1.device, dtype=x1.dtype)) * (t1 - t0) + t0
+                    t_lognorm = torch.sigmoid(torch.randn((x1.shape[0],), device=x1.device, dtype=x1.dtype)) * (t1 - t0) + t0
+                    t_uni = th.rand((x1.shape[0],), device=x1.device, dtype=x1.dtype) * (t1 - t0) + t0
+                    t = torch.where(torch.rand_like(t_lognorm) < 0.9, t_lognorm, t_uni)
             else:
                 raise NotImplementedError
                 assert (

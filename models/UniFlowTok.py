@@ -220,7 +220,7 @@ def vfloss(x: Tensor, y: Tensor, cos_margin: float=0.4, distmat_margin: float=0.
 # Encoder and Decoder
 # ================================
 
-def grad_leak(x, ratio: float=1e-4):
+def grad_leak(x, ratio: float=1e-6):
     return ratio * x + (1-ratio) * x.detach() 
 
 class UniTok(nn.Module):
@@ -339,16 +339,16 @@ class UniTok(nn.Module):
         self.rope_tensor = nn.Buffer(rope_tensor, persistent=False)
 
     def applynoise(self, img: Tensor, noise_ratio: float=0.):
-        if noise_ratio < 1e-5:
-            return img
+        #if noise_ratio < 1e-5:
+        #    return img
         B = img.shape[0]
         noise_r = noise_ratio * torch.rand((B, 1, 1, 1), dtype=img.dtype, device=img.device)
         x = noise_r * torch.randn_like(img) + (1-noise_r) * img
         return x
     
     def applymask(self, x: Tensor, mask_ratio: float = 0.):
-        if mask_ratio < 1e-5:
-            return x
+        # if mask_ratio < 1e-5:
+        #    return x
         mask_r = mask_ratio * torch.rand((x.shape[0], 1), device=x.device)
         mask = torch.rand((x.shape[0], x.shape[1]), device=x.device) < mask_r
         x = torch.where(mask.unsqueeze(-1), self.mask_emb.unsqueeze(0), x)
@@ -390,10 +390,9 @@ class UniTok(nn.Module):
             return x, align_loss, midx
         return x, None, midx
     
-    def encoder_forward(self, x: Tensor, mask_ratio: float = 0., noise_ratio: float=0., checkpoint: bool=False, z_align: Tensor=None, label: Tensor=None):
+    def encoder_forward(self, x: Tensor, mask_ratio: float = 0., noise_ratio: float=0., checkpoint: bool=False, z_align: Tensor=None):
         """forward pass through encoder."""
-        if label is None:
-            label = self.default_label(x)
+        label = self.default_label(x)
         if self.training:
             label = self.random_label_flip(label)
 
@@ -420,7 +419,8 @@ class UniTok(nn.Module):
         t = torch.ones((B,), device=z.device, dtype=z.dtype)
         ret, rec_z1, rec_img, align_loss, midz = self.flow_forward(self.decoder_innorm(z), label, t, checkpoint, z_align)
         return rec_img, rec_z1, align_loss, midz
-                
+
+    @torch.compile                
     def flow_forward(self, z: Tensor, label: Tensor, t: Tensor, checkpoint=False, z_align: Tensor=None, mask_ratio: float=0.):
         """forward pass through decoder."""
         z0 = z
@@ -578,10 +578,9 @@ class FlowTok(nn.Module):
         x = ratio * x + (1-ratio) * noise
         return x
 
-    # @torch.compile
     def forward(self, x: Tensor, label: Tensor, z_align: Tensor, checkpoint: bool=False, enc_only: bool=False):
         if enc_only:
-            z, rec_img1, align_loss1, enc_z = self.unitok.encoder_forward(x, mask_ratio=0., noise_ratio=0., checkpoint=False, z_align=None, label=None)
+            z, rec_img1, align_loss1, enc_z = self.unitok.encoder_forward(x, mask_ratio=0., noise_ratio=0., checkpoint=True, z_align=None)
             return z, enc_z
 
         checkpoint = True
@@ -592,7 +591,7 @@ class FlowTok(nn.Module):
         else:
             z_align1 = self.z_alignnorm(self.z_alignhead(z_align[:, 5:]).flatten(0, -2)).unflatten(0, (B, -1))
         
-        z, rec_img1, align_loss1, enc_z = self.unitok.encoder_forward(x, mask_ratio=self.mask_ratio, noise_ratio=self.noise_ratio, checkpoint=checkpoint, z_align=z_align1, label=None)
+        z, rec_img1, align_loss1, enc_z = self.unitok.encoder_forward(x, mask_ratio=self.mask_ratio, noise_ratio=self.noise_ratio, checkpoint=checkpoint, z_align=z_align1)
 
         z = z
         
@@ -608,17 +607,17 @@ class FlowTok(nn.Module):
         return z, t, pathnoise, y, velopred, (align_loss1, align_loss3), z_align2, (rec_img1, rec_z3, cls_pred), dec_z
     
     def velocity(self, x, t, y):
-        velo = self.unitok.flow_forward(x, y, t)[0]
+        velo = self.unitok.flow_forward(x, y, t, checkpoint=True)[0]
         return velo
     
     def tokenize(self, x: Tensor, no_reshape: bool=False) -> Tensor:
         """tokenize input image and normalize the latent tokens."""
-        z = self.unitok.encoder_forward(x, 0., 0.)[0]
+        z = self.unitok.encoder_forward(x, 0., 0., checkpoint=True)[0]
         return z
     
     def detokenize(self, z: Tensor) -> Tensor:
         """detokenize latent representation back to image."""
-        decoded_images = self.unitok.decoder_forward(z)[0]
+        decoded_images = self.unitok.decoder_forward(z, checkpoint=True)[0]
         return torch.clamp(decoded_images * 0.5 + 0.5, 0.0, 1.0)
 
     @torch.inference_mode()
