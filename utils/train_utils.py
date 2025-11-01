@@ -1316,12 +1316,12 @@ class DistributedBarlowTwinsLoss(nn.Module):
         nondiag = cov.flatten()[1:].reshape(D-1,D+1)[:, :-1] # (D-1, D)
         return diag, nondiag
 
-    def forward(self, z1: Tensor, z2: Tensor):
+    def forward(self, z1: Tensor, z2: Tensor, use_global: bool=True):
 
         z1 = z1.flatten(1, -1)
         z2 = z2.flatten(1, -1)
 
-        if self.world_size > 1:
+        if self.world_size > 1 and use_global:
             with torch.no_grad():
                 z1_gathered = [torch.zeros_like(z1) for _ in range(self.world_size)]
                 z2_gathered = [torch.zeros_like(z2) for _ in range(self.world_size)]
@@ -1400,91 +1400,109 @@ def train_one_epoch_flowtok(
         WARMUP_EPOCH = 10
         # Forward pass and generator loss
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            if True:
-                with torch.no_grad():
-                    x_dino = to_IMAGENET_NORMAL(x*0.5 + 0.5)
-                    z_dinov3 = dinov3(x_dino).last_hidden_state
-                    z_dinov3 = z_dinov3
-            else: 
-                z_dinov3 = None
-            
-            with torch.no_grad():
-                direct_z, enc_z = ema_model.forward(x, label=data_dict["label"], z_align=z_dinov3, checkpoint=True, enc_only=True)
-            
-            z, t, pathnoise, y, velopred, (align_loss1, align_loss3), z_align2, (rec_img1, rec_z3, cls_pred), dec_z = model(x_aug, label=data_dict["label"], z_align=None, checkpoint=True)
-            if True:# args.no_perturb:
-                z_nonoise = z
+            if args.train_decoder_only:
+                z, t, pathnoise, y, velopred, (align_loss1, align_loss3), z_align2, (rec_img1, rec_z3, cls_pred), dec_z, aug_encz = model(x, label=data_dict["label"], z_align=None, checkpoint=True)
+                loss_dict = {"diff_loss": (velopred - grad_leak(z-pathnoise, args.diff_leak)).square().mean()}
+                loss = loss_dict["diff_loss"]
             else:
-                z, z_nonoise = z
-
-            B = z_nonoise.shape[0]
-            D = z_nonoise.flatten(1, -1).shape[1]
-
-            targets = x * 0.5 + 0.5
-            reconstructions = y * 0.5 + 0.5
-
-
-            cov_diag, cov_nondiag = btloss.forward(z, z)
-            '''
-            norm_coeff = 2 ** -0.5
-            byol_diag, byol_nondiag = btloss.forward(norm_coeff * velopred, norm_coeff * (z_nonoise-pathnoise))
-            byol_pos = (1-byol_diag).square().mean()
-            '''
-            byol_pos, byol_nondiag = (velopred - (z_nonoise-pathnoise)).square().mean(), cov_nondiag
-
-            loss_dict = {}
-            if align_loss1 is not None and args.align_layers > 0:
-                loss_dict.update({
-                        "align_loss1": align_loss1.mean(),
-                        # "align_loss2": align_loss2.mean(),
-                        "align_loss3": align_loss3.mean(),
-                    })
+                if True:
+                    with torch.no_grad():
+                        x_dino = to_IMAGENET_NORMAL(x*0.5 + 0.5)
+                        z_dinov3 = dinov3(x_dino).last_hidden_state
+                        z_dinov3 = z_dinov3
+                else: 
+                    z_dinov3 = None
                 
-            loss_dict["vf_align"] = 1 - F.cosine_similarity(z_align2, z_dinov3[:, 5:], dim=-1).mean()
+                with torch.no_grad():
+                    if not args.train_decoder_only:
+                        direct_z, enc_z = ema_model.forward(x, label=data_dict["label"], z_align=z_dinov3, checkpoint=False, enc_only=True)
+                    else:
+                        direct_z, enc_z = model.module.forward(x, label=data_dict["label"], z_align=z_dinov3, checkpoint=False, enc_only=True)
+                
+                z, t, pathnoise, y, velopred, (align_loss1, align_loss3), z_align2, (rec_img1, rec_z3, cls_pred), dec_z, aug_encz = model(x_aug, label=data_dict["label"], z_align=None, checkpoint=True)
+                if True:# args.no_perturb:
+                    z_nonoise = z
+                else:
+                    z, z_nonoise = z
 
-            tmpt = t.clamp(min=0.01, max=0.99)
-            inv_t_distribution = 1/(0.1 + 0.9 * (2*3.14)**(-0.5) / (tmpt * (1-tmpt)) * torch.exp(-0.5 * torch.log(tmpt/(1-tmpt)).square()))
-            recon_time_weight = 2*t # * inv_t_distribution
-            diff_time_weight = 2*t #(1/(1 - t.clamp_max(0.95))).square()
+                B = z_nonoise.shape[0]
+                D = z_nonoise.flatten(1, -1).shape[1]
 
-            cov_neg = (cov_nondiag).square()
-            cov_pos = (1-cov_diag).square()
-            loss_dict.update({
-                "cls_loss": F.cross_entropy(cls_pred, data_dict["label"].flatten(), label_smoothing=0.1),
-                "byol_pos": byol_pos,
-                "byol_neg": (byol_nondiag).square().mean(),
-                "cov_pos": cov_pos.mean() + cov_pos.amax(dim=-1).mean(),
-                "cov_neg": cov_neg.mean() + cov_neg.amax(dim=-1).mean(),
-                "diff_loss": (velopred - grad_leak(direct_z-pathnoise, args.diff_leak)).square().mean(),
-                "reconstruction_cos": 1 - torch.cosine_similarity((targets-targets.mean(dim=(-1, -2), keepdim=True)).flatten(1, -1), (reconstructions-reconstructions.mean(dim=(-1, -2), keepdim=True)).flatten(1, -1), dim=-1).mean(),
-                "reconstruction_l1": F.smooth_l1_loss(targets, reconstructions, reduction="mean", beta=1e-2),
-                "reconstruction_l2_weighted": ((targets-reconstructions).square().flatten(1, -1).mean(dim=-1) * recon_time_weight).mean(),
-                "rec_aux1": (rec_img1 - x_aug).square().mean(),
-                "enc_dec_align": 1 - F.cosine_similarity(enc_z, dec_z, dim=-1).mean(),
-                "rec_auxz3": ((rec_z3 - direct_z).square().flatten(1, -1).mean(dim=-1) * diff_time_weight).mean()
-                })
-            loss, tloss_dict = loss_fn(targets, reconstructions, None, epoch, "generator")
-            loss_dict.update(tloss_dict)
-            
-            diff_weight = args.diff_weight # max(0, min(frac_epoch - WARMUP_EPOCH, 1)) * 
+                targets = x * 0.5 + 0.5
+                reconstructions = y * 0.5 + 0.5
 
-            loss = loss + 16 * loss_dict["reconstruction_l2_weighted"]
-            loss = loss + loss_dict["vf_align"]
-            loss = loss + 0.01 * loss_dict["cls_loss"]
-            loss = loss + 4 * loss_dict["rec_aux1"]
-            #loss = loss + loss_dict["rec_aux2"] 
-            loss = loss +  loss_dict["enc_dec_align"] # args.denoise_weight
-            loss = loss +  args.denoise_weight * loss_dict["rec_auxz3"]
-            # loss = loss + args.reconstruction_weight * 0.25 * loss_dict["rec_aux3"]
-            loss = loss + args.cos_weight * loss_dict["reconstruction_cos"]
-            # loss = loss + args.log_weight * loss_dict["log_reconstruction_loss"]
-            loss = loss + diff_weight * loss_dict["diff_loss"]
-            loss = loss + args.diffbyol_weight * loss_dict["byol_pos"] + args.byol_weight * loss_dict["byol_neg"]
-            loss = loss + args.cov_weight * loss_dict["cov_pos"] + args.cov_weight * loss_dict["cov_neg"]
-            if "align_loss1" in loss_dict:
-                loss = loss + args.align1_weight * loss_dict["align_loss1"]
-                # loss = loss + args.align2_weight * loss_dict["align_loss2"]
-                loss = loss + args.align3_weight * loss_dict["align_loss3"]
+                y_dino = to_IMAGENET_NORMAL(y*0.5 + 0.5)
+                y_dino = dinov3(y_dino).last_hidden_state
+                y_dino = y_dino
+
+                cov_diag, cov_nondiag = btloss.forward(z, z)
+                align_diag, align_nondiag = btloss.forward(aug_encz.flatten(1, -1).transpose(0, 1), aug_encz.flatten(1, -1).transpose(0, 1), use_global=False)
+                '''
+                norm_coeff = 2 ** -0.5
+                byol_diag, byol_nondiag = btloss.forward(norm_coeff * velopred, norm_coeff * (z_nonoise-pathnoise))
+                byol_pos = (1-byol_diag).square().mean()
+                '''
+                byol_pos, byol_nondiag = (velopred - (z_nonoise-pathnoise)).square().mean(), cov_nondiag
+
+                loss_dict = {}
+                if align_loss1 is not None and args.align_layers > 0:
+                    loss_dict.update({
+                            "align_loss1": align_loss1.mean(),
+                            # "align_loss2": align_loss2.mean(),
+                            "align_loss3": align_loss3.mean(),
+                        })
+                    
+                loss_dict["vf_align"] = 1 - F.cosine_similarity(z_align2, z_dinov3[:, 5:], dim=-1).mean()
+
+                tmpt = t.clamp(min=0.01, max=0.99)
+                inv_t_distribution = 1/(0.1 + 0.9 * (2*3.14)**(-0.5) / (tmpt * (1-tmpt)) * torch.exp(-0.5 * torch.log(tmpt/(1-tmpt)).square()))
+                recon_time_weight = 2*t # * inv_t_distribution
+                diff_time_weight = 1 #2*t #(1/(1 - t.clamp_max(0.95))).square()
+
+                cov_neg = (cov_nondiag).square()
+                cov_pos = (1-cov_diag).square()
+                align_pos = (1 - align_diag).square()
+                align_neg = (align_nondiag).square()
+                loss_dict.update({
+                    "cls_loss": F.cross_entropy(cls_pred, data_dict["label"].flatten(), label_smoothing=0.1),
+                    "byol_pos": byol_pos,
+                    "byol_neg": (byol_nondiag).square().mean(),
+                    "cov_pos": cov_pos.mean() + cov_pos.amax(dim=-1).mean(),
+                    "cov_neg": cov_neg.mean() + cov_neg.amax(dim=-1).mean(),
+                    # "align_pos": align_pos.mean() + align_pos.amax(dim=-1).mean(),
+                    "align_neg": align_neg.mean() + align_neg.amax(dim=-1).mean(),
+                    "rec_aux1": (rec_img1 - x_aug).square().mean(),
+                    "enc_dec_align": ((1 - F.cosine_similarity(enc_z, dec_z, dim=-1).mean(dim=-1)) * diff_time_weight).mean(dim=-1),
+                    "rec_auxz3": ((rec_z3 - direct_z).square().flatten(1, -1).mean(dim=-1) * diff_time_weight).mean(dim=-1),
+                    "diff_loss": (velopred - grad_leak(direct_z-pathnoise, args.diff_leak)).square().mean(),
+                    "reconstruction_cos": 1 - torch.cosine_similarity((targets-targets.mean(dim=(-1, -2), keepdim=True)).flatten(1, -1), (reconstructions-reconstructions.mean(dim=(-1, -2), keepdim=True)).flatten(1, -1), dim=-1).mean(),
+                    "reconstruction_l1": F.smooth_l1_loss(targets, reconstructions, reduction="mean", beta=1e-2),
+                    "reconstruction_l2_weighted": ((targets-reconstructions).square().flatten(1, -1).mean(dim=-1) * recon_time_weight).mean(),
+                    "perceptual": ((1 - F.cosine_similarity(z_dinov3, y_dino, dim=-1).mean(dim=-1)) * recon_time_weight).mean(dim=-1)
+                    })
+                loss, tloss_dict = loss_fn(targets, reconstructions, None, epoch, "generator")
+                loss_dict.update(tloss_dict)
+                
+                diff_weight = args.diff_weight # max(0, min(frac_epoch - WARMUP_EPOCH, 1)) * 
+
+                loss = loss + 16 * loss_dict["reconstruction_l2_weighted"]
+                loss = loss + loss_dict["perceptual"]
+                loss = loss + loss_dict["vf_align"]
+                loss = loss + 0.01 * loss_dict["cls_loss"]
+                loss = loss + 4 * loss_dict["rec_aux1"]
+                #loss = loss + loss_dict["rec_aux2"] 
+                loss = loss +  loss_dict["enc_dec_align"] # args.denoise_weight
+                loss = loss +  args.denoise_weight * loss_dict["rec_auxz3"]
+                # loss = loss + args.reconstruction_weight * 0.25 * loss_dict["rec_aux3"]
+                loss = loss + args.cos_weight * loss_dict["reconstruction_cos"]
+                # loss = loss + args.log_weight * loss_dict["log_reconstruction_loss"]
+                loss = loss + diff_weight * loss_dict["diff_loss"]
+                loss = loss + args.diffbyol_weight * loss_dict["byol_pos"] + args.byol_weight * loss_dict["byol_neg"]
+                loss = loss + args.cov_weight * loss_dict["cov_pos"] + args.cov_weight * loss_dict["cov_neg"] + args.cov_weight * loss_dict["align_neg"]
+                if "align_loss1" in loss_dict:
+                    loss = loss + args.align1_weight * loss_dict["align_loss1"]
+                    # loss = loss + args.align2_weight * loss_dict["align_loss2"]
+                    loss = loss + args.align3_weight * loss_dict["align_loss3"]
 
 
             # Process loss dictionary

@@ -56,7 +56,7 @@ def main(args: argparse.Namespace) -> int:
         args, model, optimizer, loss_scaler, ema_model,
         loss_fn, discriminator_optimizer, discriminator_loss_scaler
     )
-    if args.train_decoder_only and hasattr(model, "freeze_everything_but_decoder"):
+    if args.train_decoder_only:
         model.freeze_everything_but_decoder()
     
     from transformers import AutoModel

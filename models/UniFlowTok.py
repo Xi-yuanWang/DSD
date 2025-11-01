@@ -156,7 +156,7 @@ class DiTBlock(nn.Module):
         self.norm1, self.norm2 = norm_layer(dim), norm_layer(dim)
         self.attn = Attention(dim, num_heads)
         self.mlp = SwiGLUFFN(dim, int(2 / 3 * dim * mlp_ratio))
-        self.affinelayer = nn.Sequential(nn.LayerNorm(dim), nn.SiLU(inplace=True), nn.Linear(dim, 6*dim))
+        self.affinelayer = nn.Sequential(nn.Linear(dim, 64), nn.Linear(64, 6*dim))#nn.Linear(dim, 32), nn.SiLU(inplace=True), nn.Linear(32, 6*dim)) # nn.LayerNorm(dim), nn.SiLU(inplace=True), nn.Linear(dim, 6*dim)
         nn.init.zeros_(self.affinelayer[-1].weight)
         nn.init.zeros_(self.affinelayer[-1].bias)
 
@@ -291,7 +291,8 @@ class UniTok(nn.Module):
 
         # transformer layers
         self.ln_pre = nn.LayerNorm(width, elementwise_affine=False)
-        self.transformer = nn.ModuleList([Block(dim=width, num_heads=num_heads, norm_layer=partial(nn.LayerNorm, elementwise_affine=False)) for _ in range(num_layers - 3 * head_layers)])
+        self.transformer = nn.ModuleList([Block(dim=width, num_heads=num_heads, norm_layer=partial(nn.LayerNorm, elementwise_affine=False)) for _ in range(num_layers - head_layers)])
+        self.headtransformer = nn.ModuleList([DiTBlock(dim=width, num_heads=num_heads, norm_layer=partial(nn.LayerNorm, elementwise_affine=False)) for _ in range(head_layers)])
         self.align_heads = nn.ModuleList([nn.Linear(width, align_width) if align_width != width else nn.Identity() for _ in range(align_layers)])
         self.ln_post = nn.LayerNorm(width, elementwise_affine=False)
         # output layers
@@ -390,6 +391,18 @@ class UniTok(nn.Module):
             return x, align_loss, midx
         return x, None, midx
     
+    @torch.compile
+    def headmodelforward(self, x, cond, checkpoint: bool):
+        rope = self.rope_tensor[:, :-self.anchor_tokens].expand(x.shape[0], -1, -1)
+        x = self.ln_pre(x)
+        for layer_idx, block in enumerate(self.headtransformer):
+            if checkpoint:
+                x = torch.utils.checkpoint.checkpoint(block, x, rope, cond, use_reentrant=False)
+            else:
+                x = block(x, rope, cond)
+        x = self.ln_post(x)
+        return x
+
     def encoder_forward(self, x: Tensor, mask_ratio: float = 0., noise_ratio: float=0., checkpoint: bool=False, z_align: Tensor=None):
         """forward pass through encoder."""
         label = self.default_label(x)
@@ -420,7 +433,7 @@ class UniTok(nn.Module):
         ret, rec_z1, rec_img, align_loss, midz = self.flow_forward(self.decoder_innorm(z), label, t, checkpoint, z_align)
         return rec_img, rec_z1, align_loss, midz
 
-    @torch.compile                
+    @torch.compile            
     def flow_forward(self, z: Tensor, label: Tensor, t: Tensor, checkpoint=False, z_align: Tensor=None, mask_ratio: float=0.):
         """forward pass through decoder."""
         z0 = z
@@ -442,12 +455,14 @@ class UniTok(nn.Module):
         midz = midz[:, :- self.anchor_tokens]
         z2 = z[:, :- self.anchor_tokens]
 
-        affine_s, affine_o, affine_s1 = self.diffusion_headaffine(grad_leak(cond)).split(self.width, dim=-1)
-        ret = self.diffusion_head((1+affine_s.unsqueeze(1)) * grad_leak(z2) + affine_o.unsqueeze(1)) + affine_s1.unsqueeze(1) * grad_leak(z0)
-        # ret = (2 ** 0.5) * self.diffusion_outnorm(ret)
+        # DiT part
+        ret = self.headmodelforward(grad_leak(z2), cond, checkpoint)
+        affine_s, affine_o, affine_s1 = self.diffusion_headaffine(cond).split(self.width, dim=-1)
+        ret = self.diffusion_head((1+affine_s.unsqueeze(1)) * ret + affine_o.unsqueeze(1)) + affine_s1.unsqueeze(1) * grad_leak(z0)
+
         if z_align is not None:
-            return ret, self.latent_head_rebuild(z2), self.img_head(z2), align_loss, midz
-        return ret, self.latent_head_rebuild(z2), self.img_head(z2), None, midz
+            return ret, self.latent_head_rebuild(z2), self.img_head(z2), align_loss, (midz, z2)
+        return ret, self.latent_head_rebuild(z2), self.img_head(z2), None, (midz, z2)
 
 # ================================
 # Main FlowTok Model
@@ -517,21 +532,18 @@ class FlowTok(nn.Module):
         self.z_alignhead = nn.Identity()# nn.Linear(align_width, align_width)
         self.vfhead = nn.Linear(self.unitok.width, align_width)
         self.linmid = nn.Linear(self.unitok.width, self.unitok.width)
-        
+        self.need_checkpoint = True
+
+
     def freeze_everything_but_decoder(self) -> None:
         """freeze all parameters except the decoder, used for decoder fine-tuning"""
         for param in self.parameters():
             param.requires_grad_(False)
 
         module_recover = [
-            self.unitok.img_head, 
-            self.unitok.decoder_transformer, 
-            self.unitok.diffusion_head, 
-            self.unitok.diffusion_transformer,
-            self.unitok.latent_embed,
-            self.unitok.decode_emb,
-            self.unitok.time_emb,
-            self.unitok.label_emb]
+            self.unitok.headtransformer, 
+            self.unitok.diffusion_head,
+            self.unitok.diffusion_headaffine]
 
         for m in module_recover:
             if hasattr(m, "requires_grad_"):
@@ -541,8 +553,9 @@ class FlowTok(nn.Module):
                     param.requires_grad_(True)
 
         params_M = sum(p.numel() for p in self.parameters() if p.requires_grad) / 1e6
+        print(f"[FlowTok] trainable params: {params_M:.2f}M (after freezing all but decoder)", flush=True)
         logger.info(f"[FlowTok] trainable params: {params_M:.2f}M (after freezing all but decoder)")
-
+        self.need_checkpoint = False
 
     @torch.inference_mode()
     def generate(self, labels):
@@ -580,10 +593,10 @@ class FlowTok(nn.Module):
 
     def forward(self, x: Tensor, label: Tensor, z_align: Tensor, checkpoint: bool=False, enc_only: bool=False):
         if enc_only:
-            z, rec_img1, align_loss1, enc_z = self.unitok.encoder_forward(x, mask_ratio=0., noise_ratio=0., checkpoint=True, z_align=None)
+            z, rec_img1, align_loss1, enc_z = self.unitok.encoder_forward(x, mask_ratio=0., noise_ratio=0., checkpoint=False, z_align=None)
             return z, enc_z
 
-        checkpoint = True
+        checkpoint = self.need_checkpoint
         # checkpoint = False
         B = x.shape[0]
         if z_align is None:
@@ -600,11 +613,11 @@ class FlowTok(nn.Module):
         alpha_t = t 
         beta_t = 1 - t
         pathz = alpha_t.reshape(-1, 1, 1) * z + beta_t.reshape(-1, 1, 1) * pathnoise
-        velopred, rec_z3, y, align_loss3, dec_z = self.unitok.flow_forward(pathz, label, t, checkpoint, z_align1, mask_ratio=0.)
+        velopred, rec_z3, y, align_loss3, (dec_midz, dec_z) = self.unitok.flow_forward(pathz, label, t, checkpoint, z_align1, mask_ratio=0.)
 
         cls_pred = self.unitok.cls_head(pathz)
-        dec_z, z_align2 = self.linmid(dec_z), self.vfhead(dec_z)
-        return z, t, pathnoise, y, velopred, (align_loss1, align_loss3), z_align2, (rec_img1, rec_z3, cls_pred), dec_z
+        dec_z, z_align2 = self.linmid(dec_z) + dec_z, self.vfhead(dec_midz) #
+        return z, t, pathnoise, y, velopred, (align_loss1, align_loss3), z_align2, (rec_img1, rec_z3, cls_pred), dec_z, enc_z
     
     def velocity(self, x, t, y):
         velo = self.unitok.flow_forward(x, y, t, checkpoint=True)[0]
