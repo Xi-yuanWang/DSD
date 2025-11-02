@@ -456,9 +456,9 @@ class UniTok(nn.Module):
         z2 = z[:, :- self.anchor_tokens]
 
         # DiT part
-        ret = self.headmodelforward(grad_leak(z2), cond, checkpoint)
-        affine_s, affine_o, affine_s1 = self.diffusion_headaffine(cond).split(self.width, dim=-1)
-        ret = self.diffusion_head((1+affine_s.unsqueeze(1)) * ret + affine_o.unsqueeze(1)) + affine_s1.unsqueeze(1) * grad_leak(z0)
+        ret = self.headmodelforward(z2.detach(), grad_leak(cond, 1e-5), checkpoint)
+        affine_s, affine_o, affine_s1 = self.diffusion_headaffine(grad_leak(cond, 1e-5)).split(self.width, dim=-1)
+        ret = self.diffusion_head((1+affine_s.unsqueeze(1)) * ret + affine_o.unsqueeze(1)) + affine_s1.unsqueeze(1) * z0.detach()
 
         if z_align is not None:
             return ret, self.latent_head_rebuild(z2), self.img_head(z2), align_loss, (midz, z2)
