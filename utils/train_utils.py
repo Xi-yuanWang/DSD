@@ -1405,7 +1405,7 @@ def train_one_epoch_flowtok(
                 loss_dict = {"diff_loss": (velopred - grad_leak(z-pathnoise, args.diff_leak)).square().mean()}
                 loss = loss_dict["diff_loss"]
             else:
-                if True:
+                if args.align2_weight > 0:
                     with torch.no_grad():
                         x_dino = to_IMAGENET_NORMAL(x*0.5 + 0.5)
                         z_dinov3 = dinov3(x_dino).last_hidden_state
@@ -1431,9 +1431,10 @@ def train_one_epoch_flowtok(
                 targets = x * 0.5 + 0.5
                 reconstructions = y * 0.5 + 0.5
 
-                y_dino = to_IMAGENET_NORMAL(y*0.5 + 0.5)
-                y_dino = dinov3(y_dino).last_hidden_state
-                y_dino = y_dino
+                if args.align2_weight > 0:
+                    y_dino = to_IMAGENET_NORMAL(y*0.5 + 0.5)
+                    y_dino = dinov3(y_dino).last_hidden_state
+                    y_dino = y_dino
 
                 cov_diag, cov_nondiag = btloss.forward(z, z)
                 align_diag, align_nondiag = btloss.forward(aug_encz.flatten(1, -1).transpose(0, 1), aug_encz.flatten(1, -1).transpose(0, 1), use_global=False)
@@ -1451,8 +1452,8 @@ def train_one_epoch_flowtok(
                             # "align_loss2": align_loss2.mean(),
                             "align_loss3": align_loss3.mean(),
                         })
-                    
-                loss_dict["vf_align"] = 1 - F.cosine_similarity(z_align2, z_dinov3[:, 5:], dim=-1).mean()
+                if args.align2_weight > 0:
+                    loss_dict["vf_align"] = 1 - F.cosine_similarity(z_align2, z_dinov3[:, 5:], dim=-1).mean()
 
                 tmpt = t.clamp(min=0.01, max=0.99)
                 inv_t_distribution = 1/(0.1 + 0.9 * (2*3.14)**(-0.5) / (tmpt * (1-tmpt)) * torch.exp(-0.5 * torch.log(tmpt/(1-tmpt)).square()))
@@ -1477,17 +1478,18 @@ def train_one_epoch_flowtok(
                     "diff_loss": (velopred - grad_leak(direct_z-pathnoise, args.diff_leak)).square().mean(),
                     "reconstruction_cos": 1 - torch.cosine_similarity((targets-targets.mean(dim=(-1, -2), keepdim=True)).flatten(1, -1), (reconstructions-reconstructions.mean(dim=(-1, -2), keepdim=True)).flatten(1, -1), dim=-1).mean(),
                     "reconstruction_l1": F.smooth_l1_loss(targets, reconstructions, reduction="mean", beta=1e-2),
-                    "reconstruction_l2_weighted": ((targets-reconstructions).square().flatten(1, -1).mean(dim=-1) * recon_time_weight).mean(),
-                    "perceptual": ((1 - F.cosine_similarity(z_dinov3, y_dino, dim=-1).mean(dim=-1)) * recon_time_weight).mean(dim=-1)
-                    })
+                    "reconstruction_l2_weighted": ((targets-reconstructions).square().flatten(1, -1).mean(dim=-1) * recon_time_weight).mean()})
+                if args.align2_weight > 0:
+                    loss_dict["perceptual"] = ((1 - F.cosine_similarity(z_dinov3, y_dino, dim=-1).mean(dim=-1)) * recon_time_weight).mean(dim=-1)
                 loss, tloss_dict = loss_fn(targets, reconstructions, None, epoch, "generator")
                 loss_dict.update(tloss_dict)
                 
                 diff_weight = args.diff_weight # max(0, min(frac_epoch - WARMUP_EPOCH, 1)) * 
 
                 loss = loss + 16 * loss_dict["reconstruction_l2_weighted"]
-                loss = loss + loss_dict["perceptual"]
-                loss = loss + loss_dict["vf_align"]
+                if args.align2_weight > 0:
+                    loss = loss + loss_dict["perceptual"]
+                    loss = loss + loss_dict["vf_align"]
                 loss = loss + 0.01 * loss_dict["cls_loss"]
                 loss = loss + 4 * loss_dict["rec_aux1"]
                 #loss = loss + loss_dict["rec_aux2"] 
@@ -1498,7 +1500,7 @@ def train_one_epoch_flowtok(
                 # loss = loss + args.log_weight * loss_dict["log_reconstruction_loss"]
                 loss = loss + diff_weight * loss_dict["diff_loss"]
                 loss = loss + args.diffbyol_weight * loss_dict["byol_pos"] + args.byol_weight * loss_dict["byol_neg"]
-                loss = loss + args.cov_weight * loss_dict["cov_pos"] + args.cov_weight * loss_dict["cov_neg"] + args.cov_weight * loss_dict["align_neg"]
+                loss = loss + args.cov_weight * loss_dict["cov_pos"] + args.cov_weight * loss_dict["cov_neg"] + 0.01 * loss_dict["align_neg"]
                 if "align_loss1" in loss_dict:
                     loss = loss + args.align1_weight * loss_dict["align_loss1"]
                     # loss = loss + args.align2_weight * loss_dict["align_loss2"]

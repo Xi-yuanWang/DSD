@@ -125,8 +125,8 @@ def main(args: argparse.Namespace) -> int:
 
         # periodic visualization
         if (epoch + 1) % args.vis_freq == 0:
-            visualize_tokenizer(args, model_wo_ddp, None, vis_base, epoch, use_emas=[False]) # ema_model
-            visualize_flowtok(args, model_wo_ddp, None, visgen_base, epoch, use_emas=[False]) # ema_model
+            visualize_tokenizer(args, model_wo_ddp, ema_model, vis_base, epoch) # ema_model
+            visualize_flowtok(args, model_wo_ddp, ema_model, visgen_base, epoch) # ema_model
 
         # online evaluation
         if (args.online_eval and (epoch + 1) % args.eval_freq == 0 and (epoch + 1) != args.epochs):
