@@ -156,7 +156,7 @@ def ckpt_resume(
 
             # load the loss module state dict if it exists
             if "loss_module" in checkpoint and loss_module is not None:
-                msg = loss_module.load_state_dict(checkpoint["loss_module"])
+                msg = loss_module.load_state_dict(checkpoint["loss_module"], strict=False)
                 logger.info(f"[Model-resume] Loaded loss_module: {msg}")
 
             if "discriminator_optimizer" in checkpoint and discriminator_optimizer is not None:

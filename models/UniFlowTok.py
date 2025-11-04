@@ -592,11 +592,11 @@ class FlowTok(nn.Module):
         return x
 
     def forward(self, x: Tensor, label: Tensor, z_align: Tensor, checkpoint: bool=False, enc_only: bool=False):
+        checkpoint = self.need_checkpoint
         if enc_only:
             z, rec_img1, align_loss1, enc_z = self.unitok.encoder_forward(x, mask_ratio=0., noise_ratio=0., checkpoint=False, z_align=None)
             return z, enc_z
 
-        checkpoint = self.need_checkpoint
         # checkpoint = False
         B = x.shape[0]
         if z_align is None:

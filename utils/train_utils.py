@@ -1457,7 +1457,7 @@ def train_one_epoch_flowtok(
 
                 tmpt = t.clamp(min=0.01, max=0.99)
                 inv_t_distribution = 1/(0.1 + 0.9 * (2*3.14)**(-0.5) / (tmpt * (1-tmpt)) * torch.exp(-0.5 * torch.log(tmpt/(1-tmpt)).square()))
-                recon_time_weight = 2*t # * inv_t_distribution
+                recon_time_weight = 1 # 2*t # * inv_t_distribution
                 diff_time_weight = 1 #2*t #(1/(1 - t.clamp_max(0.95))).square()
 
                 cov_neg = (cov_nondiag).square()
@@ -1468,10 +1468,10 @@ def train_one_epoch_flowtok(
                     "cls_loss": F.cross_entropy(cls_pred, data_dict["label"].flatten(), label_smoothing=0.1),
                     "byol_pos": byol_pos,
                     "byol_neg": (byol_nondiag).square().mean(),
-                    "cov_pos": cov_pos.mean() + cov_pos.amax(dim=-1).mean(),
-                    "cov_neg": cov_neg.mean() + cov_neg.amax(dim=-1).mean(),
+                    "cov_pos": cov_pos.mean(),# + cov_pos.amax(dim=-1).mean(),
+                    "cov_neg": cov_neg.mean(),# + cov_neg.amax(dim=-1).mean(),
                     # "align_pos": align_pos.mean() + align_pos.amax(dim=-1).mean(),
-                    "align_neg": align_neg.mean() + align_neg.amax(dim=-1).mean(),
+                    "align_neg": align_neg.mean(),# + align_neg.amax(dim=-1).mean(),
                     "rec_aux1": (rec_img1 - x_aug).square().mean(),
                     "enc_dec_align": ((1 - F.cosine_similarity(enc_z, dec_z, dim=-1).mean(dim=-1)) * diff_time_weight).mean(dim=-1),
                     "rec_auxz3": ((rec_z3 - direct_z).square().flatten(1, -1).mean(dim=-1) * diff_time_weight).mean(dim=-1),
@@ -1490,7 +1490,7 @@ def train_one_epoch_flowtok(
                 if args.align2_weight > 0:
                     loss = loss + loss_dict["perceptual"]
                     loss = loss + loss_dict["vf_align"]
-                loss = loss + 0.01 * loss_dict["cls_loss"]
+                loss = loss + 0.1 * loss_dict["cls_loss"]
                 loss = loss + 4 * loss_dict["rec_aux1"]
                 #loss = loss + loss_dict["rec_aux2"] 
                 loss = loss +  loss_dict["enc_dec_align"] # args.denoise_weight
