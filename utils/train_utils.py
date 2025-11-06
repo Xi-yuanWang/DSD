@@ -1438,11 +1438,6 @@ def train_one_epoch_flowtok(
 
                 cov_diag, cov_nondiag = btloss.forward(z, z)
                 align_diag, align_nondiag = btloss.forward(aug_encz.flatten(1, -1).transpose(0, 1), aug_encz.flatten(1, -1).transpose(0, 1), use_global=False)
-                '''
-                norm_coeff = 2 ** -0.5
-                byol_diag, byol_nondiag = btloss.forward(norm_coeff * velopred, norm_coeff * (z_nonoise-pathnoise))
-                byol_pos = (1-byol_diag).square().mean()
-                '''
                 byol_pos, byol_nondiag = (velopred - (z_nonoise-pathnoise)).square().mean(), cov_nondiag
 
                 loss_dict = {}
@@ -1455,14 +1450,12 @@ def train_one_epoch_flowtok(
                 if args.align2_weight > 0:
                     loss_dict["vf_align"] = 1 - F.cosine_similarity(z_align2, z_dinov3[:, 5:], dim=-1).mean()
 
-                tmpt = t.clamp(min=0.01, max=0.99)
-                inv_t_distribution = 1/(0.1 + 0.9 * (2*3.14)**(-0.5) / (tmpt * (1-tmpt)) * torch.exp(-0.5 * torch.log(tmpt/(1-tmpt)).square()))
-                recon_time_weight = 1 # 2*t # * inv_t_distribution
-                diff_time_weight = 1 #2*t #(1/(1 - t.clamp_max(0.95))).square()
-
+                # tmpt = t.clamp(min=0.01, max=0.99)
+                # inv_t_distribution = 1/(0.1 + 0.9 * (2*3.14)**(-0.5) / (tmpt * (1-tmpt)) * torch.exp(-0.5 * torch.log(tmpt/(1-tmpt)).square()))
+                recon_time_weight = 1 
+                diff_time_weight = 1 
                 cov_neg = (cov_nondiag).square()
                 cov_pos = (1-cov_diag).square()
-                align_pos = (1 - align_diag).square()
                 align_neg = (align_nondiag).square()
                 loss_dict.update({
                     "cls_loss": F.cross_entropy(cls_pred, data_dict["label"].flatten(), label_smoothing=0.1),
@@ -1470,15 +1463,11 @@ def train_one_epoch_flowtok(
                     "byol_neg": (byol_nondiag).square().mean(),
                     "cov_pos": cov_pos.mean(),# + cov_pos.amax(dim=-1).mean(),
                     "cov_neg": cov_neg.mean(),# + cov_neg.amax(dim=-1).mean(),
-                    # "align_pos": align_pos.mean() + align_pos.amax(dim=-1).mean(),
                     "align_neg": align_neg.mean(),# + align_neg.amax(dim=-1).mean(),
                     "rec_aux1": (rec_img1 - x_aug).square().mean(),
                     "enc_dec_align": ((1 - F.cosine_similarity(enc_z, dec_z, dim=-1).mean(dim=-1)) * diff_time_weight).mean(dim=-1),
                     "rec_auxz3": ((rec_z3 - direct_z).square().flatten(1, -1).mean(dim=-1) * diff_time_weight).mean(dim=-1),
-                    "diff_loss": (velopred - grad_leak(direct_z-pathnoise, args.diff_leak)).square().mean(),
-                    "reconstruction_cos": 1 - torch.cosine_similarity((targets-targets.mean(dim=(-1, -2), keepdim=True)).flatten(1, -1), (reconstructions-reconstructions.mean(dim=(-1, -2), keepdim=True)).flatten(1, -1), dim=-1).mean(),
-                    "reconstruction_l1": F.smooth_l1_loss(targets, reconstructions, reduction="mean", beta=1e-2),
-                    "reconstruction_l2_weighted": ((targets-reconstructions).square().flatten(1, -1).mean(dim=-1) * recon_time_weight).mean()})
+                    "diff_loss": (velopred - grad_leak(direct_z-pathnoise, args.diff_leak)).square().mean()})
                 if args.align2_weight > 0:
                     loss_dict["perceptual"] = ((1 - F.cosine_similarity(z_dinov3, y_dino, dim=-1).mean(dim=-1)) * recon_time_weight).mean(dim=-1)
                 loss, tloss_dict = loss_fn(targets, reconstructions, None, epoch, "generator")
@@ -1486,24 +1475,19 @@ def train_one_epoch_flowtok(
                 
                 diff_weight = args.diff_weight # max(0, min(frac_epoch - WARMUP_EPOCH, 1)) * 
 
-                loss = loss + 16 * loss_dict["reconstruction_l2_weighted"]
+                # loss = loss + 16 * loss_dict["reconstruction_l2_weighted"]
                 if args.align2_weight > 0:
                     loss = loss + loss_dict["perceptual"]
                     loss = loss + loss_dict["vf_align"]
                 loss = loss + 0.1 * loss_dict["cls_loss"]
-                loss = loss + 4 * loss_dict["rec_aux1"]
-                #loss = loss + loss_dict["rec_aux2"] 
+                loss = loss + 0.25 * args.reconstruction_weight * loss_dict["rec_aux1"]
                 loss = loss +  loss_dict["enc_dec_align"] # args.denoise_weight
                 loss = loss +  args.denoise_weight * loss_dict["rec_auxz3"]
-                # loss = loss + args.reconstruction_weight * 0.25 * loss_dict["rec_aux3"]
-                loss = loss + args.cos_weight * loss_dict["reconstruction_cos"]
-                # loss = loss + args.log_weight * loss_dict["log_reconstruction_loss"]
                 loss = loss + diff_weight * loss_dict["diff_loss"]
                 loss = loss + args.diffbyol_weight * loss_dict["byol_pos"] + args.byol_weight * loss_dict["byol_neg"]
-                loss = loss + args.cov_weight * loss_dict["cov_pos"] + args.cov_weight * loss_dict["cov_neg"] + 0.01 * loss_dict["align_neg"]
+                loss = loss + args.cov_weight * loss_dict["cov_pos"] + args.cov_weight * loss_dict["cov_neg"] + args.cov_weight * loss_dict["align_neg"]
                 if "align_loss1" in loss_dict:
                     loss = loss + args.align1_weight * loss_dict["align_loss1"]
-                    # loss = loss + args.align2_weight * loss_dict["align_loss2"]
                     loss = loss + args.align3_weight * loss_dict["align_loss3"]
 
 
@@ -1951,6 +1935,167 @@ def evaluate_generator(
 
     # distributed cleanup
     if not args.keep_eval_folder:
+        start_time = time.perf_counter()
+        # each GPU removes only its own files
+        subset_files = [f"{eval_dir}/{index:06d}.png" for index in range(start_idx, end_idx)]
+        for file_path in subset_files:
+            try:
+                os.remove(file_path)
+            except FileNotFoundError:
+                pass
+
+        # ensure all processes wait here before proceeding
+        torch.distributed.barrier()
+
+        # rank 0 removes the directories if they are empty
+        if rank == 0:
+            if not os.listdir(eval_dir):
+                os.rmdir(eval_dir)
+            logger.info(f"Removed evaluation folder: {eval_dir}")
+        logger.info(f"Cleanup time: {time.perf_counter() - start_time:.2f}s")
+
+    # ensure all processes wait here before proceeding
+    torch.distributed.barrier()
+    torch.cuda.empty_cache()
+    time_str = str(datetime.timedelta(seconds=time.perf_counter() - eval_start_time))
+    logger.info(f"Total evaluation time (gen+save+cleanup): {time_str}")
+    logger.info(f"Results saved in {args.log_dir}/eval_summary.txt")
+    return {"fid": fid, "is": inception_score} if rank == 0 else None
+
+
+@torch.inference_mode()
+def evaluate_flowtok(
+    args: argparse.Namespace,
+    model: torch.nn.Module,
+    ema_model: torch.nn.Module,
+    epoch: int,
+    wandb_logger: WandbLogger | None,
+    use_ema: bool = True,
+    cfg: float | None = None,
+    num_images: int = 50000,
+):
+    model.eval()
+    cfg = cfg or args.cfg  # use the cfg from the args if not provided
+    eval_dir = f"{args.eval_dir}/epoch_{epoch:03d}_use_ema={use_ema}-cfg={cfg}"
+    eval_start_time = time.perf_counter()
+    world_size, rank = dist.get_world_size(), dist.get_global_rank()
+    per_gpu_bsz = args.eval_bsz
+    device = torch.device("cuda")
+    if rank == 0:
+        os.makedirs(eval_dir, exist_ok=True)
+
+    # get the start and end indices for this rank
+    start_idx, end_idx = get_start_end_indices(num_images, world_size, rank)
+    samples_per_gpu = end_idx - start_idx
+
+    # calculate the number of batches needed
+    n_batches = (samples_per_gpu + per_gpu_bsz - 1) // per_gpu_bsz
+
+    if use_ema:
+        logger.info("Using EMA model for evaluation.")
+        ema_model.store(model)
+        ema_model.copy_to(model)
+
+    # prepare for image generation
+    if args.force_class_of_interest:
+        all_classes = args.class_of_interest
+        num_classes = len(all_classes)
+    else:
+        all_classes = list(range(args.num_classes))
+        num_classes = args.num_classes
+    num_repeats = (num_images + num_classes - 1) // num_classes
+    all_classes = (all_classes * num_repeats)[: num_images]
+    all_classes = np.array(all_classes, dtype=np.int64)
+
+    rank_classes = all_classes[start_idx:end_idx]
+
+    logger.info("Generating images for evaluation...")
+    logger.info(f"{world_size=}, {rank=}, {samples_per_gpu=}, {n_batches=}, {per_gpu_bsz=}")
+    logger.info(
+        f"Setting: {use_ema=}, {cfg=}, {num_images=}"
+    )
+    gen_time, save_time, gen_cnt = 0, 0, 0
+    gen_start = time.perf_counter()
+
+    for cur_idx in trange(n_batches, desc=f"Rank{rank}", position=rank):
+        # get the start and end indices for this batch
+        batch_start = cur_idx * per_gpu_bsz
+        batch_end = min(batch_start + per_gpu_bsz, samples_per_gpu)
+        y = torch.from_numpy(rank_classes[batch_start:batch_end]).long().to(device)
+
+        # Generate samples
+        start_time = time.perf_counter()
+        samples = model.generate(y, cfg=cfg)
+        gen_time += time.perf_counter() - start_time
+        gen_cnt += len(samples)
+        samples = to_uint8_numpy(samples)
+
+        img_per_gpu_per_sec = gen_cnt / gen_time
+        elapsed_time = time.perf_counter() - gen_start
+        eta = elapsed_time / (cur_idx + 1) * (n_batches - cur_idx - 1)
+        logger.info(
+            f"[{cur_idx+1}/{n_batches}] Generated {gen_cnt} images in {gen_time:.2f}s. "
+            f"Images per second per gpu: {img_per_gpu_per_sec:.4f}. "
+            f"Seconds per image: {gen_time / gen_cnt:.4f}. "
+            f"Elapsed time: {str(datetime.timedelta(seconds=elapsed_time))} "
+            f"ETA (save time included): {str(datetime.timedelta(seconds=eta))}"
+        )
+        logger.info(f"FIDs will be logged to {args.log_dir}/eval_summary.txt")
+
+        # save generated images
+        start_time = time.perf_counter()
+        for i, sample in enumerate(samples):
+            global_index = start_idx + batch_start + i
+            Image.fromarray(sample).save(f"{eval_dir}/{global_index:06d}.png")
+        save_time += time.perf_counter() - start_time
+        del samples
+        torch.cuda.empty_cache()
+
+    # synchronize across processes
+    torch.distributed.barrier()
+    gen_time_str = str(datetime.timedelta(seconds=gen_time))
+    save_time_str = str(datetime.timedelta(seconds=save_time))
+    img_per_gpu_per_sec = samples_per_gpu / gen_time if gen_time > 0 else 0
+    sec_per_img = gen_time / samples_per_gpu if samples_per_gpu > 0 else 0
+    logger.info(
+        f"Generation finishes. "
+        f"Gen time: {gen_time_str}, Save time: {save_time_str}, "
+        f"Images per GPU per second: {img_per_gpu_per_sec:.4f}, "
+        f"Seconds per image: {sec_per_img:.4f}, "
+        f"Images per second: {img_per_gpu_per_sec * world_size:.4f}"
+    )
+    if rank == 0:
+        num_imgs = len(os.listdir(eval_dir))
+        # sanity check to make sure the number of images is correct
+        logger.info(f"Final number of images: {num_imgs}")
+
+    # restore EMA parameters
+    if use_ema:
+        ema_model.restore(model)
+
+    torch.distributed.barrier()
+    if rank == 0:
+        metrics_dict = evaluate_FID(eval_dir, None, fid_stats_path=args.fid_stats_path)
+        fid = metrics_dict["frechet_inception_distance"]
+        inception_score = metrics_dict["inception_score_mean"]
+        if wandb_logger is not None:
+            log_dict = {
+                f"eval/FID_ema={use_ema}-nimgs={num_imgs}-cfg={cfg}": fid,
+                f"eval/IS_ema={use_ema}-nimgs={num_imgs}-cfg={cfg}": inception_score,
+                f"eval/Img_per_sec_per_gpu_ema={use_ema}-nimgs={num_imgs}-cfg={cfg}": img_per_gpu_per_sec,
+                f"eval/Sec_per_img_ema={use_ema}-nimgs={num_imgs}-cfg={cfg}": sec_per_img,
+            }
+            wandb_logger.update(log_dict, step=epoch * 1000)
+            logger.info(f"Logged evaluation metrics: {log_dict}")
+        log_str = f"Epoch {epoch}, {use_ema=}, {cfg=}, {num_imgs=}, fid={fid}, is={inception_score}"
+        with open(f"{args.log_dir}/eval_summary.txt", "a") as f:
+            f.write(log_str + "\n")
+
+    # ensure evaluation is done before cleanup
+    torch.distributed.barrier()
+
+    # distributed cleanup
+    if False: # not args.keep_eval_folder:
         start_time = time.perf_counter()
         # each GPU removes only its own files
         subset_files = [f"{eval_dir}/{index:06d}.png" for index in range(start_idx, end_idx)]

@@ -21,7 +21,7 @@ from utils.builders import (
     create_vis_dataloader,
 )
 from utils.misc import ckpt_resume, save_checkpoint
-from utils.train_utils import evaluate_tokenizer, setup, train_one_epoch_flowtok, visualize_tokenizer, visualize_flowtok
+from utils.train_utils import evaluate_flowtok, setup, train_one_epoch_flowtok, visualize_tokenizer, visualize_flowtok
 
 # performance optimizations
 torch.backends.cuda.matmul.allow_tf32 = True
@@ -57,6 +57,8 @@ def main(args: argparse.Namespace) -> int:
         loss_fn, discriminator_optimizer, discriminator_loss_scaler
     )
     if args.train_decoder_only:
+        with torch.no_grad():
+            ema_model.copy_to(model)
         model.freeze_everything_but_decoder()
     
     from transformers import AutoModel
@@ -84,9 +86,9 @@ def main(args: argparse.Namespace) -> int:
     # evaluation-only mode
     if args.evaluate:
         torch.cuda.empty_cache()
-        for use_ema in [False, True]:
-            evaluate_tokenizer(
-                args, model_wo_ddp, ema_model, data_loader_val, args.start_epoch, wandb_logger, use_ema
+        for use_ema in [True]:
+            evaluate_flowtok(
+                args, model_wo_ddp, ema_model, args.start_epoch, wandb_logger, use_ema, cfg=args.cfg
             )
         return 0
 
@@ -131,16 +133,16 @@ def main(args: argparse.Namespace) -> int:
         # online evaluation
         if (args.online_eval and (epoch + 1) % args.eval_freq == 0 and (epoch + 1) != args.epochs):
             torch.cuda.empty_cache()
-            for use_ema in [False, True]:
-                evaluate_tokenizer(
-                    args, model_wo_ddp, ema_model, data_loader_val, epoch + 1, wandb_logger, use_ema
+            for use_ema in [True]:
+                evaluate_flowtok(
+                    args, model_wo_ddp, ema_model, epoch + 1, wandb_logger, use_ema, cfg=args.cfg
                 )
 
     # final evaluation
     total_time = int(time.time() - start_time + args.last_elapsed_time)
     logger.info(f"Training time {str(datetime.timedelta(seconds=total_time))}")
 
-    for use_ema in [False, True]:
+    for use_ema in [True]:
         evaluate_tokenizer(args, model_wo_ddp, ema_model, data_loader_val, args.epochs, wandb_logger, use_ema)
 
     return 0
@@ -155,6 +157,9 @@ def get_args_parser():
     parser.add_argument("--start_epoch", default=0, type=int)
     parser.add_argument("--epochs", default=200, type=int)
     parser.add_argument("--batch_size", default=64, type=int, help="Batch size per GPU for training")
+
+    parser.add_argument("--cfg", default=1.0, type=float, help="cfg in generation")
+    parser.add_argument("--force_class_of_interest", action="store_true", help="setting in generation")
 
     # model parameters
     parser.add_argument("--model", default="detok_BB", type=str)
@@ -209,7 +214,7 @@ def get_args_parser():
     # logging parameters
     parser.add_argument("--output_dir", default="./work_dirs")
     parser.add_argument("--print_freq", type=int, default=100)
-    parser.add_argument("--eval_freq", type=int, default=10)
+    parser.add_argument("--eval_freq", type=int, default=5)
     parser.add_argument("--vis_freq", type=int, default=5)
     parser.add_argument("--save_freq", type=int, default=1)
     parser.add_argument("--last_elapsed_time", type=float, default=0.0)
@@ -228,7 +233,7 @@ def get_args_parser():
     parser.add_argument("--fid_stats_path", type=str, default="data/fid_stats/val_fid_statistics_file.npz")
     parser.add_argument("--keep_eval_folder", action="store_true")
     parser.add_argument("--evaluate", action="store_true")
-    parser.add_argument("--eval_bsz", type=int, default=256)
+    parser.add_argument("--eval_bsz", type=int, default=1024)
 
     # optimization parameters
     parser.add_argument("--lr", type=float, default=None)

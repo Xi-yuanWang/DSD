@@ -380,9 +380,11 @@ class ReconstructionLoss(nn.Module):
         reconstruction_weight: float = 1.0,
         kl_weight: float = 1e-6,
         logvar_init: float = 0.0,
-        d_loss_weight: float = 1.0
+        d_loss_weight: float = 1.0,
+        perceptual_start_epoch: int = 20,
     ):
         super().__init__()
+        self.perceptual_start_epoch = perceptual_start_epoch
         self.reconstruction_loss = reconstruction_loss
         self.reconstruction_weight = reconstruction_weight
 
@@ -475,8 +477,9 @@ class ReconstructionLoss(nn.Module):
             raise ValueError(f"unsuppored reconstruction_loss {self.reconstruction_loss}")
         reconstruction_loss *= self.reconstruction_weight
 
-        if self.perceptual_weight > 0:
+        if self.perceptual_weight > 0 and epoch > self.perceptual_start_epoch:
             # compute perceptual loss
+            self.reconstruction_weight = 1.
             perceptual_loss = self.perceptual_loss(inputs, reconstructions).mean()
         else:
             perceptual_loss = torch.zeros((), device=inputs.device)
