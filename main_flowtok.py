@@ -85,12 +85,39 @@ def main(args: argparse.Namespace) -> int:
 
     # evaluation-only mode
     if args.evaluate:
-        torch.cuda.empty_cache()
-        for use_ema in [True]:
-            evaluate_flowtok(
-                args, model_wo_ddp, ema_model, args.start_epoch, wandb_logger, use_ema, cfg=args.cfg
-            )
-        return 0
+        evaluate_flowtok(
+                    args, model_wo_ddp, ema_model, args.start_epoch, wandb_logger, use_ema=True, cfg=args.cfg, cfg_start_interval=args.cfg_start_interval, num_images=args.num_images
+                )
+        exit()
+        import utils.distributed as dist
+        import optuna
+        rank = dist.get_global_rank()
+        if rank == 0:
+            stu = optuna.create_study(storage=f"sqlite:///{args.eval_dir}/epoch_{args.start_epoch:03d}_use_ema={True}-n={args.num_images}.db", study_name="FIDmin", direction="minimize", load_if_exists=True)
+        while True:
+            if rank == 0:
+                trial = stu.ask()
+                cfg = trial.suggest_float("cfg", 0.99, 15, step=0.1)
+                cfg_start_interval = trial.suggest_float("cfg_start_interval", -0.01, 0.9, step=0.01)
+                plist = [cfg, cfg_start_interval]
+            else:
+                plist = [None, None]
+            torch.distributed.broadcast_object_list(plist, src=0)
+            cfg, cfg_start_interval = plist[0], plist[1]
+            print(f"=={rank}==cfg, csi", cfg, cfg_start_interval)
+            ret = evaluate_flowtok(
+                    args, model_wo_ddp, ema_model, args.start_epoch, wandb_logger, use_ema=True, cfg=cfg, cfg_start_interval=cfg_start_interval, num_images=args.num_images
+                )
+
+            if rank == 0:
+                value = [float(ret["fid"])]                
+                # Validate the trial argument.
+                from optuna.trial import TrialState
+                frozen_trial = stu._storage.get_trial(trial._trial_id)
+                stu.sampler.after_trial(stu, frozen_trial, TrialState.COMPLETE, value)
+                stu._storage.set_trial_state_values(frozen_trial._trial_id, TrialState.COMPLETE, value)
+                stu._log_completed_trial(value, trial.number, trial.params)         
+        exit()
 
     # training loop
     logger.info(f"Start training from {args.start_epoch} to {args.epochs}")
@@ -159,6 +186,7 @@ def get_args_parser():
     parser.add_argument("--batch_size", default=64, type=int, help="Batch size per GPU for training")
 
     parser.add_argument("--cfg", default=1.0, type=float, help="cfg in generation")
+    parser.add_argument("--cfg_start_interval", default=0.1, type=float, help="time to start apply cfg")
     parser.add_argument("--force_class_of_interest", action="store_true", help="setting in generation")
 
     # model parameters
@@ -201,6 +229,7 @@ def get_args_parser():
     parser.add_argument("--kl_loss_weight", default=1e-6, type=float)
     parser.add_argument("--reconstruction_weight", default=1e-6, type=float)
     parser.add_argument("--cov_weight", default=1.0, type=float)
+    parser.add_argument("--cls_weight", default=0.1, type=float, help="weight of classification loss")
     parser.add_argument("--byol_weight", default=1.0, type=float)
     parser.add_argument("--diffbyol_weight", default=1.0, type=float)
     parser.add_argument("--diff_img_ratio", default=1.0, type=float)

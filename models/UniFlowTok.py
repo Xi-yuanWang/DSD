@@ -558,14 +558,14 @@ class FlowTok(nn.Module):
         self.need_checkpoint = False
 
     @torch.inference_mode()
-    def generate(self, labels, cfg: float=1.0):
+    def generate(self, labels, cfg: float=1.0, cfg_start_interval: float=0.1):
         """generate samples using the model."""
         device = labels.device
         n_samples = labels.shape[0]
         z = torch.randn(n_samples, self.unitok.seq_len, self.unitok.token_channels)
         z = z.to(device)
 
-        model_kwargs = dict(y=labels, cfg_scale_v=cfg)
+        model_kwargs = dict(y=labels, cfg_scale_v=cfg, cfg_csi_v=cfg_start_interval)
         model_fn = self.velocity
 
         # generate samples
@@ -619,8 +619,8 @@ class FlowTok(nn.Module):
         dec_z, z_align2 = self.linmid(dec_z) + dec_z, self.vfhead(dec_midz) #
         return z, t, pathnoise, y, velopred, (align_loss1, align_loss3), z_align2, (rec_img1, rec_z3, cls_pred), dec_z, enc_z
     
-    def velocity(self, x, t, y, cfg_scale_v: float):
-        if cfg_scale_v > 1.00001 and t[0].item() > 0.10:
+    def velocity(self, x, t, y, cfg_scale_v: float, cfg_csi_v: float):
+        if cfg_scale_v > 1.00001 and t[0].item() > cfg_csi_v:
             velo1 = self.unitok.flow_forward(x, y, t, checkpoint=True)[0]
             velo2 = self.unitok.flow_forward(x, self.unitok.default_label(x), t, checkpoint=True)[0]
             velo = velo2 + cfg_scale_v * (velo1 - velo2)

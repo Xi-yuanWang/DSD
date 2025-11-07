@@ -17,4 +17,4 @@ def create_npz_from_sample_folder(sample_dir, num=50_000):
     print(f"Saved .npz file to {npz_path} [shape={samples.shape}].")
     return npz_path
 if __name__ == "__main__":
-    create_npz_from_sample_folder("work_dirs/1dtok/cov5_dino61ft/eval/epoch_006_use_ema=True-cfg=7.5")
+    create_npz_from_sample_folder("work_dirs/1dtok/cov5_dino61Bft/eval/epoch_007_use_ema=True-cfg=6.09-csi=0.3-n=50000/")

@@ -381,7 +381,7 @@ class ReconstructionLoss(nn.Module):
         kl_weight: float = 1e-6,
         logvar_init: float = 0.0,
         d_loss_weight: float = 1.0,
-        perceptual_start_epoch: int = 20,
+        perceptual_start_epoch: int = 15,
     ):
         super().__init__()
         self.perceptual_start_epoch = perceptual_start_epoch

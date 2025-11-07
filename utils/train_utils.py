@@ -1479,7 +1479,7 @@ def train_one_epoch_flowtok(
                 if args.align2_weight > 0:
                     loss = loss + loss_dict["perceptual"]
                     loss = loss + loss_dict["vf_align"]
-                loss = loss + 0.1 * loss_dict["cls_loss"]
+                loss = loss + args.cls_weight * loss_dict["cls_loss"]
                 loss = loss + 0.25 * args.reconstruction_weight * loss_dict["rec_aux1"]
                 loss = loss +  loss_dict["enc_dec_align"] # args.denoise_weight
                 loss = loss +  args.denoise_weight * loss_dict["rec_auxz3"]
@@ -1973,10 +1973,11 @@ def evaluate_flowtok(
     use_ema: bool = True,
     cfg: float | None = None,
     num_images: int = 50000,
+    cfg_start_interval: float =0.1,
 ):
     model.eval()
     cfg = cfg or args.cfg  # use the cfg from the args if not provided
-    eval_dir = f"{args.eval_dir}/epoch_{epoch:03d}_use_ema={use_ema}-cfg={cfg}"
+    eval_dir = f"{args.eval_dir}/epoch_{epoch:03d}_use_ema={use_ema}-cfg={cfg}-csi={cfg_start_interval}-n={num_images}"
     eval_start_time = time.perf_counter()
     world_size, rank = dist.get_world_size(), dist.get_global_rank()
     per_gpu_bsz = args.eval_bsz
@@ -2025,7 +2026,7 @@ def evaluate_flowtok(
 
         # Generate samples
         start_time = time.perf_counter()
-        samples = model.generate(y, cfg=cfg)
+        samples = model.generate(y, cfg=cfg, cfg_start_interval=cfg_start_interval)
         gen_time += time.perf_counter() - start_time
         gen_cnt += len(samples)
         samples = to_uint8_numpy(samples)
@@ -2087,7 +2088,8 @@ def evaluate_flowtok(
             }
             wandb_logger.update(log_dict, step=epoch * 1000)
             logger.info(f"Logged evaluation metrics: {log_dict}")
-        log_str = f"Epoch {epoch}, {use_ema=}, {cfg=}, {num_imgs=}, fid={fid}, is={inception_score}"
+
+        log_str = f"Epoch {epoch}, {use_ema=}, {cfg=}, {cfg_start_interval=}, {num_imgs=}, fid={fid}, is={inception_score}"
         with open(f"{args.log_dir}/eval_summary.txt", "a") as f:
             f.write(log_str + "\n")
 

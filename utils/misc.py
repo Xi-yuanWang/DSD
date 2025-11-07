@@ -65,7 +65,7 @@ def get_grad_norm_(parameters, norm_type: float = 2.0) -> torch.Tensor:
 class NativeScalerWithGradNormCount:
     state_dict_key = "amp_scaler"
 
-    def __init__(self, enabled: bool = True):
+    def __init__(self, enabled: bool = False):
         self._scaler = torch.GradScaler(device="cuda", enabled=enabled)
 
     def __call__(
