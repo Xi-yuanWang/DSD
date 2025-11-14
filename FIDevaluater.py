@@ -44,10 +44,10 @@ def main():
     # than after the next print(), to help prevent confusion.
     evaluator.warmup()
 
-    # print("computing reference batch activations...")
-    # ref_acts = evaluator.read_activations(args.ref_batch)
+    print("computing reference batch activations...")
+    ref_acts = evaluator.read_activations(args.ref_batch)
     print("computing/reading reference batch statistics...")
-    ref_stats, ref_stats_spatial = evaluator.read_statistics(args.ref_batch, None)
+    ref_stats, ref_stats_spatial = evaluator.read_statistics(args.ref_batch, ref_acts)
 
     print("computing sample batch activations...")
     sample_acts = evaluator.read_activations(args.sample_batch)
@@ -58,9 +58,9 @@ def main():
     print("Inception Score:", evaluator.compute_inception_score(sample_acts[0]))
     print("FID:", sample_stats.frechet_distance(ref_stats))
     print("sFID:", sample_stats_spatial.frechet_distance(ref_stats_spatial))
-    #prec, recall = evaluator.compute_prec_recall(ref_acts[0], sample_acts[0])
-    #print("Precision:", prec)
-    #print("Recall:", recall)
+    prec, recall = evaluator.compute_prec_recall(ref_acts[0], sample_acts[0])
+    print("Precision:", prec)
+    print("Recall:", recall)
 
 
 class InvalidFIDException(Exception):

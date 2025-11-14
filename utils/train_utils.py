@@ -328,7 +328,7 @@ def train_one_epoch_tokenizer(
 
         # Adjust learning rates
         misc.adjust_learning_rate(optimizer, frac_epoch, args)
-        misc.adjust_learning_rate(discriminator_optimizer, frac_epoch, args)
+        misc.adjust_learning_rate(discriminator_optimizer, frac_epoch, args, is_discriminator=True)
 
         # Forward pass and generator loss
         with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -1103,7 +1103,7 @@ def train_one_epoch_tokenizer_contrast(
 
         # Adjust learning rates
         misc.adjust_learning_rate(optimizer, frac_epoch, args)
-        misc.adjust_learning_rate(discriminator_optimizer, frac_epoch, args)
+        misc.adjust_learning_rate(discriminator_optimizer, frac_epoch, args, is_discriminator=True)
 
         # Forward pass and generator loss
         with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -1341,6 +1341,21 @@ class DistributedBarlowTwinsLoss(nn.Module):
         
         return self.covmat(z1_all, z2_all)
 
+
+import torch
+
+@torch.no_grad()
+def effective_rank(matrix):
+    with torch.no_grad():
+        mat_gathered = [torch.zeros_like(matrix) for _ in range(dist.get_world_size())]
+        torch.distributed.all_gather(mat_gathered, matrix)
+        matrix = torch.cat(mat_gathered, dim=0)
+    S = torch.linalg.svdvals(matrix.to(torch.float))
+    S_normalized = S / (S.sum()+1e-6)
+    entropy = -(S_normalized * torch.log(S_normalized + 1e-6)).sum()
+    # effective_rank = torch.exp(entropy)
+    return entropy
+
 def train_one_epoch_flowtok(
     args: argparse.Namespace,
     model: torch.nn.Module,
@@ -1395,9 +1410,9 @@ def train_one_epoch_flowtok(
 
         # Adjust learning rates
         misc.adjust_learning_rate(optimizer, frac_epoch, args)
-        misc.adjust_learning_rate(discriminator_optimizer, frac_epoch, args)
+        misc.adjust_learning_rate(discriminator_optimizer, frac_epoch, args, is_discriminator=True)
 
-        WARMUP_EPOCH = 10
+        WARMUP_EPOCH = args.warmup_epochs
         # Forward pass and generator loss
         with torch.autocast("cuda", dtype=torch.bfloat16):
             if args.train_decoder_only:
@@ -1436,9 +1451,10 @@ def train_one_epoch_flowtok(
                     y_dino = dinov3(y_dino).last_hidden_state
                     y_dino = y_dino
 
-                cov_diag, cov_nondiag = btloss.forward(z, z)
-                align_diag, align_nondiag = btloss.forward(aug_encz.flatten(1, -1).transpose(0, 1), aug_encz.flatten(1, -1).transpose(0, 1), use_global=False)
-                byol_pos, byol_nondiag = (velopred - (z_nonoise-pathnoise)).square().mean(), cov_nondiag
+                if args.cov_weight > 0:
+                    cov_diag, cov_nondiag = btloss.forward(z, z)
+                    align_diag, align_nondiag = btloss.forward(aug_encz.flatten(1, -1).transpose(0, 1), aug_encz.flatten(1, -1).transpose(0, 1), use_global=False)
+                    byol_pos, byol_nondiag = (velopred - (z_nonoise-pathnoise)).square().mean(), cov_nondiag
 
                 loss_dict = {}
                 if align_loss1 is not None and args.align_layers > 0:
@@ -1454,22 +1470,34 @@ def train_one_epoch_flowtok(
                 # inv_t_distribution = 1/(0.1 + 0.9 * (2*3.14)**(-0.5) / (tmpt * (1-tmpt)) * torch.exp(-0.5 * torch.log(tmpt/(1-tmpt)).square()))
                 recon_time_weight = 1 
                 diff_time_weight = 1 
-                cov_neg = (cov_nondiag).square()
-                cov_pos = (1-cov_diag).square()
-                align_neg = (align_nondiag).square()
+                if args.cov_weight > 0:                            
+                    cov_neg = (cov_nondiag).square()
+                    cov_pos = (1-cov_diag).square()
+                    align_neg = (align_nondiag).square()
                 loss_dict.update({
+                    # "z_er": effective_rank(z.flatten(1, -1)),
+                    # "zd_er": effective_rank(direct_z.flatten(1, -1)),
+                    # "zp_er": effective_rank(rec_z3.flatten(1, -1)),
+                    # "zf_er": effective_rank(rec_z3.flatten(1, -1) + pathnoise.flatten(1, -1)),
                     "cls_loss": F.cross_entropy(cls_pred, data_dict["label"].flatten(), label_smoothing=0.1),
-                    "byol_pos": byol_pos,
-                    "byol_neg": (byol_nondiag).square().mean(),
-                    "cov_pos": cov_pos.mean(),# + cov_pos.amax(dim=-1).mean(),
-                    "cov_neg": cov_neg.mean(),# + cov_neg.amax(dim=-1).mean(),
-                    "align_neg": align_neg.mean(),# + align_neg.amax(dim=-1).mean(),
+                    
                     "rec_aux1": (rec_img1 - x_aug).square().mean(),
                     "enc_dec_align": ((1 - F.cosine_similarity(enc_z, dec_z, dim=-1).mean(dim=-1)) * diff_time_weight).mean(dim=-1),
                     "rec_auxz3": ((rec_z3 - direct_z).square().flatten(1, -1).mean(dim=-1) * diff_time_weight).mean(dim=-1),
-                    "diff_loss": (velopred - grad_leak(direct_z-pathnoise, args.diff_leak)).square().mean()})
+                    #((rec_z3 + pathnoise - direct_z).square().flatten(1, -1).mean(dim=-1) * diff_time_weight).mean(dim=-1),
+                    "diff_loss": (velopred - grad_leak(z-pathnoise, args.diff_leak)).square().mean()})
                 if args.align2_weight > 0:
                     loss_dict["perceptual"] = ((1 - F.cosine_similarity(z_dinov3, y_dino, dim=-1).mean(dim=-1)) * recon_time_weight).mean(dim=-1)
+                if args.cov_weight > 0:
+                    loss_dict.update(
+                        {
+                            "byol_pos": byol_pos,
+                            "byol_neg": (byol_nondiag).square().mean(),
+                            "cov_pos": cov_pos.mean(),# + cov_pos.amax(dim=-1).mean(),
+                            "cov_neg": cov_neg.mean(),# + cov_neg.amax(dim=-1).mean(),
+                            "align_neg": align_neg.mean(),# + align_neg.amax(dim=-1).mean(),
+                        }
+                    )
                 loss, tloss_dict = loss_fn(targets, reconstructions, None, epoch, "generator")
                 loss_dict.update(tloss_dict)
                 
@@ -1480,16 +1508,17 @@ def train_one_epoch_flowtok(
                     loss = loss + loss_dict["perceptual"]
                     loss = loss + loss_dict["vf_align"]
                 loss = loss + args.cls_weight * loss_dict["cls_loss"]
-                loss = loss + 0.25 * args.reconstruction_weight * loss_dict["rec_aux1"]
-                loss = loss +  loss_dict["enc_dec_align"] # args.denoise_weight
-                loss = loss +  args.denoise_weight * loss_dict["rec_auxz3"]
+                if args.denoise_weight > 0:
+                    loss = loss + 0.25 * args.reconstruction_weight * loss_dict["rec_aux1"]
+                    loss = loss +  args.denoise_weight * loss_dict["enc_dec_align"]
+                loss = loss +  loss_dict["rec_auxz3"]
                 loss = loss + diff_weight * loss_dict["diff_loss"]
-                loss = loss + args.diffbyol_weight * loss_dict["byol_pos"] + args.byol_weight * loss_dict["byol_neg"]
-                loss = loss + args.cov_weight * loss_dict["cov_pos"] + args.cov_weight * loss_dict["cov_neg"] + args.cov_weight * loss_dict["align_neg"]
+                if args.cov_weight > 0:
+                    loss = loss + args.diffbyol_weight * loss_dict["byol_pos"] + args.byol_weight * loss_dict["byol_neg"]
+                    loss = loss + args.cov_weight * loss_dict["cov_pos"] + args.cov_weight * loss_dict["cov_neg"] + args.cov_weight * loss_dict["align_neg"]
                 if "align_loss1" in loss_dict:
                     loss = loss + args.align1_weight * loss_dict["align_loss1"]
                     loss = loss + args.align3_weight * loss_dict["align_loss3"]
-
 
             # Process loss dictionary
             autoencoder_logs = {}
@@ -1505,11 +1534,14 @@ def train_one_epoch_flowtok(
         grad_norm = loss_scaler(loss, optimizer, args.grad_clip, model.parameters())
 
         # update ema model
-        ema_model.step(model, decay=min(1-(1-args.ema_rate) ** (frac_epoch/WARMUP_EPOCH), args.ema_rate))
+        if WARMUP_EPOCH > 0:
+            ema_model.step(model, decay=min(1-(1-args.ema_rate) ** (frac_epoch/WARMUP_EPOCH), args.ema_rate))
+        else:
+            ema_model.step(model, decay=args.ema_rate)
 
         # train discriminator if needed
         discriminator_logs = {}
-        if epoch >= args.discriminator_start_epoch:
+        if epoch >= args.discriminator_start_epoch and not args.train_decoder_only:
             # this loss module assumes that both x and reconstructed are in [0, 1]
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 discriminator_loss, loss_dict_discriminator = loss_fn(
@@ -1636,6 +1668,7 @@ def visualize_tokenizer(
     split: str = "val",
     use_emas: list[bool] = [True],
 ):
+    torch.cuda.empty_cache()
     world_size = dist.get_world_size()
     if world_size <= 8:
         n_vis = 128 // world_size
@@ -1690,6 +1723,7 @@ def visualize_flowtok(
     split: str = "val",
     use_emas: list[bool] = [True],
 ):
+    torch.cuda.empty_cache()
     world_size = dist.get_world_size()
     if world_size <= 8:
         n_vis = 128 // world_size
@@ -1975,6 +2009,7 @@ def evaluate_flowtok(
     num_images: int = 50000,
     cfg_start_interval: float =0.1,
 ):
+    torch.cuda.empty_cache()
     model.eval()
     cfg = cfg or args.cfg  # use the cfg from the args if not provided
     eval_dir = f"{args.eval_dir}/epoch_{epoch:03d}_use_ema={use_ema}-cfg={cfg}-csi={cfg_start_interval}-n={num_images}"
@@ -2145,7 +2180,7 @@ def evaluate_tokenizer(
     """
     model.eval()
 
-    eval_dir = f"{args.eval_dir}/epoch_{epoch:03d}_use_ema={use_ema}"
+    eval_dir = f"{args.eval_dir}/reconstruction/epoch_{epoch:03d}_use_ema={use_ema}"
     eval_start_time = time.perf_counter()
     world_size, rank = dist.get_world_size(), dist.get_global_rank()
     per_gpu_bsz = args.eval_bsz
@@ -2182,7 +2217,8 @@ def evaluate_tokenizer(
         # reconstruct images as float tensors in [0,1], shape [B, C, H, W]
         start_time = time.perf_counter()
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            reconstructed_tensor = model.reconstruct(images)
+            tokens = model.tokenize(images)
+            reconstructed_tensor = model.detokenize(tokens)
         recon_time += time.perf_counter() - start_time
 
         # count how many images we've processed so far
@@ -2295,7 +2331,7 @@ def evaluate_tokenizer(
     torch.distributed.barrier()
 
     # Cleanup if needed
-    if not args.keep_eval_folder:
+    if False: #not args.keep_eval_folder:
         start_time = time.perf_counter()
         subset_files = [f"{eval_dir}/{index:06d}.png" for index in img_ids_local]
         for file_path in subset_files:

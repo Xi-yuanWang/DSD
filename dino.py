@@ -2,6 +2,7 @@
 hf download facebook/dinov2-base --local-dir ./dinov2-base
 
 hf download --token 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 facebook/dinov3-vitb16-pretrain-lvd1689m --local-dir ./dinov3-vitb16-pretrain-lvd1689m
+hf download --token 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 facebook/dinov3-vitl16-pretrain-lvd1689m --local-dir ./dinov3-vitl16-pretrain-lvd1689m
 hf download --token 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 facebook/dinov3-vits16plus-pretrain-lvd1689m --local-dir ./dinov3-vits16plus-pretrain-lvd1689m
 facebook/dinov3-convnext-small-pretrain-lvd1689m
 facebook/dinov3-convnext-tiny-pretrain-lvd1689m

@@ -233,7 +233,7 @@ class NLayerDiscriminator(nn.Module):
                     padding=padw,
                     bias=False,
                 ),
-                nn.BatchNorm2d(ndf * nf_mult),
+                nn.InstanceNorm2d(ndf * nf_mult),
                 nn.LeakyReLU(0.2, True),
             ]
 
@@ -248,7 +248,7 @@ class NLayerDiscriminator(nn.Module):
                 padding=padw,
                 bias=False,
             ),
-            nn.BatchNorm2d(ndf * nf_mult),
+            nn.InstanceNorm2d(ndf * nf_mult),
             nn.LeakyReLU(0.2, True),
         ]
 
@@ -266,6 +266,7 @@ class PerceptualLoss(torch.nn.Module):
     def __init__(self, model_name: str = "convnext_s"):
         super().__init__()
         self.lpips = None
+        self.milo = None
         self.convnext = None
         self.dinov3_model = None
         self.loss_weight_lpips = None
@@ -278,8 +279,11 @@ class PerceptualLoss(torch.nn.Module):
         # E.g., lpips-convnext_s-1.0-2.0 refers to compute the perceptual loss
         # using both the convnext_s and lpips, and average the final loss with
         # (1.0 * loss(lpips) + 2.0 * loss(convnext_s)) / (1.0 + 2.0).
+        if "milo" in model_name:
+            from utils.MiLO_loss import MILO
+            self.milo = MILO()
 
-        if "dino" in model_name:
+        elif "dino" in model_name:
             from transformers import AutoModel
             self.dinov3_model = AutoModel.from_pretrained(model_name).eval().cuda()
 
@@ -325,6 +329,10 @@ class PerceptualLoss(torch.nn.Module):
         self.eval()
         loss = 0.0
         num_losses = 0.0
+
+        if self.milo is not None:
+            loss = loss + self.milo.forward(pred, inputs)
+            num_losses += 1
 
         # compute lpips loss, if available
         if self.lpips is not None:
@@ -381,9 +389,11 @@ class ReconstructionLoss(nn.Module):
         kl_weight: float = 1e-6,
         logvar_init: float = 0.0,
         d_loss_weight: float = 1.0,
-        perceptual_start_epoch: int = 15,
+        perceptual_start_epoch: int = 0,
+        milo_weight: float = 1.0,
     ):
         super().__init__()
+        self.milo_weight = milo_weight
         self.perceptual_start_epoch = perceptual_start_epoch
         self.reconstruction_loss = reconstruction_loss
         self.reconstruction_weight = reconstruction_weight
@@ -393,7 +403,10 @@ class ReconstructionLoss(nn.Module):
             self.perceptual_loss = PerceptualLoss(perceptual_loss).eval()
         else:
             self.perceptual_loss = None
-        
+
+        from utils.MiLO_loss import MILO
+        self.milo = MILO()
+
         self.discriminator = NLayerDiscriminator()
         self.discriminator_weight = discriminator_weight
         self.d_loss_weight = d_loss_weight
@@ -477,9 +490,10 @@ class ReconstructionLoss(nn.Module):
             raise ValueError(f"unsuppored reconstruction_loss {self.reconstruction_loss}")
         reconstruction_loss *= self.reconstruction_weight
 
-        if self.perceptual_weight > 0 and epoch > self.perceptual_start_epoch:
+        # miloloss = self.milo.forward(reconstructions, inputs)
+
+        if self.perceptual_weight > 0 and epoch >= self.perceptual_start_epoch:
             # compute perceptual loss
-            self.reconstruction_weight = 1.
             perceptual_loss = self.perceptual_loss(inputs, reconstructions).mean()
         else:
             perceptual_loss = torch.zeros((), device=inputs.device)
@@ -493,7 +507,7 @@ class ReconstructionLoss(nn.Module):
             for param in self.discriminator.parameters():
                 param.requires_grad = False
             logits_fake = self.discriminator(reconstructions)
-            generator_loss = -torch.mean(logits_fake)
+            generator_loss = -torch.mean(logits_fake) # torch.mean(F.relu( - logits_fake)) # # torch.mean(F.relu(1.0 - logits_fake).square()) #
 
         d_weight *= self.discriminator_weight
 
@@ -508,6 +522,7 @@ class ReconstructionLoss(nn.Module):
 
         total_loss = (
             reconstruction_loss
+            # + self.milo_weight * miloloss
             + self.perceptual_weight * perceptual_loss
             + self.kl_weight * kl_loss
             + d_weight * d_factor * generator_loss
@@ -518,6 +533,7 @@ class ReconstructionLoss(nn.Module):
             "reconstruction_loss": reconstruction_loss.detach(),
             "perceptual_loss": (self.perceptual_weight * perceptual_loss).detach(),
             "kl_loss": (self.kl_weight * kl_loss).detach(),
+            # "milo_loss": miloloss.detach(),
             "weighted_gan_loss": (d_weight * d_factor * generator_loss).detach(),
             "discriminator_factor": torch.tensor(d_factor),
             "d_weight": torch.tensor(d_weight),

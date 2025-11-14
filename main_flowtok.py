@@ -21,7 +21,7 @@ from utils.builders import (
     create_vis_dataloader,
 )
 from utils.misc import ckpt_resume, save_checkpoint
-from utils.train_utils import evaluate_flowtok, setup, train_one_epoch_flowtok, visualize_tokenizer, visualize_flowtok
+from utils.train_utils import evaluate_flowtok, setup, train_one_epoch_flowtok, visualize_tokenizer, visualize_flowtok, evaluate_tokenizer
 
 # performance optimizations
 torch.backends.cuda.matmul.allow_tf32 = True
@@ -49,7 +49,7 @@ def main(args: argparse.Namespace) -> int:
 
     optimizer, loss_scaler = create_optimizer_and_scaler(args, model)
     loss_fn = create_loss_module(args)
-    discriminator_optimizer, discriminator_loss_scaler = create_optimizer_and_scaler(args, loss_fn)
+    discriminator_optimizer, discriminator_loss_scaler = create_optimizer_and_scaler(args, loss_fn, is_discriminator=True)
 
     # resume from checkpoint if needed
     ckpt_resume(
@@ -76,19 +76,17 @@ def main(args: argparse.Namespace) -> int:
     model_wo_ddp = model.module if hasattr(model, "module") else model
     loss_module_wo_ddp = loss_fn.module if hasattr(loss_fn, "module") else loss_fn
 
-    # initial visualization
-    if args.vis_only:
-        visualize_flowtok(args, model_wo_ddp, ema_model, visgen_base, 0)
-        return 0
-    else:
-        visualize_tokenizer(args, model_wo_ddp, ema_model, vis_base, args.start_epoch)
-
     # evaluation-only mode
+    if args.evaluate_recon:
+        evaluate_tokenizer(args, model_wo_ddp, ema_model, data_loader_val, epoch=args.start_epoch, use_ema=True)
+        exit()
+
     if args.evaluate:
         evaluate_flowtok(
                     args, model_wo_ddp, ema_model, args.start_epoch, wandb_logger, use_ema=True, cfg=args.cfg, cfg_start_interval=args.cfg_start_interval, num_images=args.num_images
                 )
         exit()
+    if args.evaluate_opt:
         import utils.distributed as dist
         import optuna
         rank = dist.get_global_rank()
@@ -118,6 +116,13 @@ def main(args: argparse.Namespace) -> int:
                 stu._storage.set_trial_state_values(frozen_trial._trial_id, TrialState.COMPLETE, value)
                 stu._log_completed_trial(value, trial.number, trial.params)         
         exit()
+
+    # initial visualization
+    if args.vis_only:
+        visualize_flowtok(args, model_wo_ddp, ema_model, visgen_base, 0)
+        return 0
+    else:
+        visualize_tokenizer(args, model_wo_ddp, ema_model, vis_base, args.start_epoch)
 
     # training loop
     logger.info(f"Start training from {args.start_epoch} to {args.epochs}")
@@ -162,7 +167,7 @@ def main(args: argparse.Namespace) -> int:
             torch.cuda.empty_cache()
             for use_ema in [True]:
                 evaluate_flowtok(
-                    args, model_wo_ddp, ema_model, epoch + 1, wandb_logger, use_ema, cfg=args.cfg
+                    args, model_wo_ddp, ema_model, epoch + 1, wandb_logger, use_ema, cfg=args.cfg, cfg_start_interval=args.cfg_start_interval, num_images=args.num_images 
                 )
 
     # final evaluation
@@ -262,6 +267,8 @@ def get_args_parser():
     parser.add_argument("--fid_stats_path", type=str, default="data/fid_stats/val_fid_statistics_file.npz")
     parser.add_argument("--keep_eval_folder", action="store_true")
     parser.add_argument("--evaluate", action="store_true")
+    parser.add_argument("--evaluate_opt", action="store_true")
+    parser.add_argument("--evaluate_recon", action="store_true")
     parser.add_argument("--eval_bsz", type=int, default=1024)
 
     # optimization parameters

@@ -506,7 +506,7 @@ def create_reconstruction_model(args):
     return model, ema
 
 
-def create_optimizer_and_scaler(args, model, print_trainable_params=False):
+def create_optimizer_and_scaler(args, model, print_trainable_params=False, is_discriminator: bool=False):
     logger.info("creating optimizers")
 
     # exclude parameters from weight decay
@@ -550,7 +550,7 @@ def create_optimizer_and_scaler(args, model, print_trainable_params=False):
         betas=(args.beta1, args.beta2),
     )
     '''
-    optimizer = Muon(args.lr, args.weight_decay, muon_params=muon_list, adamw_params=rest_params)
+    optimizer = Muon(args.lr if not is_discriminator else args.lr * args.d_loss_weight, args.weight_decay, muon_params=muon_list, adamw_params=rest_params)
     logger.info(f"Optimizer = {str(optimizer)}")
     if print_trainable_params:
         logger.info("trainable parameters:")
@@ -572,6 +572,7 @@ def create_loss_module(args):
         logvar_init=getattr(args, "logvar_init", 0.0),
         d_loss_weight=args.d_loss_weight,
         reconstruction_weight=getattr(args, "reconstruction_weight", 1.0),
+        discriminator_weight=args.discriminator_weight
     )
     loss_module.cuda()
     logger.info("====Loss Module=====")

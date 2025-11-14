@@ -5,7 +5,10 @@ download.py
 
 dinov2*
 dinov3*
-
+MILO
+ijepa
+baseline
+*.pdf
 data/
 data
 work_dirs/

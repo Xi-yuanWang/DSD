@@ -24,6 +24,8 @@ logger = logging.getLogger("FlowTok")
 # Utility Functions
 # ================================
 
+CONDMID = 256
+
 def _to_tensor(x):
     return x.clone().detach() if isinstance(x, torch.Tensor) else torch.tensor(x)
 
@@ -156,7 +158,7 @@ class DiTBlock(nn.Module):
         self.norm1, self.norm2 = norm_layer(dim), norm_layer(dim)
         self.attn = Attention(dim, num_heads)
         self.mlp = SwiGLUFFN(dim, int(2 / 3 * dim * mlp_ratio))
-        self.affinelayer = nn.Sequential(nn.Linear(dim, 64), nn.Linear(64, 6*dim))#nn.Linear(dim, 32), nn.SiLU(inplace=True), nn.Linear(32, 6*dim)) # nn.LayerNorm(dim), nn.SiLU(inplace=True), nn.Linear(dim, 6*dim)
+        self.affinelayer = nn.Sequential(nn.Linear(2*dim, CONDMID), nn.Linear(CONDMID, 6*dim))#nn.Linear(dim, 32), nn.SiLU(inplace=True), nn.Linear(32, 6*dim)) # nn.LayerNorm(dim), nn.SiLU(inplace=True), nn.Linear(dim, 6*dim)
         nn.init.zeros_(self.affinelayer[-1].weight)
         nn.init.zeros_(self.affinelayer[-1].bias)
 
@@ -304,20 +306,19 @@ class UniTok(nn.Module):
         nn.init.zeros_(self.latent_head_rebuild.bias)
 
         self.diffusion_transformer = nn.ModuleList([DiTBlock(dim=width, num_heads=num_heads, norm_layer=partial(nn.LayerNorm, elementwise_affine=False)) for _ in range(head_layers)])
-        self.diffusion_headaffine = nn.Sequential(nn.SiLU(), nn.Linear(width, 2 * width + token_channels))
+        self.diffusion_headaffine = nn.Sequential(nn.Linear(2*width, CONDMID), nn.Linear(CONDMID, 2 * width + token_channels))
         self.diffusion_head = nn.Sequential(nn.Linear(width, self.token_channels))
         nn.init.zeros_(self.diffusion_head[-1].weight)
         nn.init.zeros_(self.diffusion_head[-1].bias)
         nn.init.zeros_(self.diffusion_headaffine[-1].weight)
         nn.init.zeros_(self.diffusion_headaffine[-1].bias)
         
-        self.cls_head = nn.Sequential(Rearrange("b l d -> b (l d)", l=self.seq_len, d=self.token_channels), nn.Linear(self.seq_len * self.token_channels, num_class, bias=False))
-        nn.init.zeros_(self.cls_head[-1].weight)
-
         self.decoder_transformer = nn.ModuleList([Block(dim=width, num_heads=num_heads, norm_layer=partial(nn.LayerNorm, elementwise_affine=False)) for _ in range(head_layers)])
         
         self.decoder_innorm = nn.RMSNorm(token_channels, elementwise_affine=False)
         self.encoder_innorm = nn.LayerNorm(width, elementwise_affine=False)
+
+        self.cls_pred_norm = nn.Identity() #nn.LayerNorm(num_class, elementwise_affine=False)
 
         midratio = 2
         self.img_head = nn.Sequential(
@@ -332,12 +333,33 @@ class UniTok(nn.Module):
         #nn.init.zeros_(self.img_head[-1].weight)
         #nn.init.zeros_(self.img_head[-1].bias)
         
+        clshead_patchsize = 4
+        clshead_middim = self.width // (self.seq_len//clshead_patchsize//clshead_patchsize)
+        self.mid_clshead = nn.Sequential(
+            Rearrange("b (h w) c -> b c h w", h=self.grid_size, w=self.grid_size),
+            nn.Conv2d(self.token_channels, 
+                      clshead_middim, 
+                      clshead_patchsize, 
+                      clshead_patchsize, bias=False),
+            nn.Conv2d(clshead_middim, 
+                      width,
+                      self.grid_size//clshead_patchsize,
+                      self.grid_size//clshead_patchsize,
+                      groups=clshead_middim//2, bias=False),
+            Rearrange("b c h w -> b (h w c)", h=1, w=1)            
+        )
 
         # rotary position embedding
         head_dim = self.transformer[0].attn.head_dim
         # (self.grid_size - 1)/2
         rope_tensor = get_rope_tensor(head_dim, self.grid_size, self.grid_size, max_freq=1, min_freq=1e-4, extra_token=anchor_tokens).unsqueeze(0)
         self.rope_tensor = nn.Buffer(rope_tensor, persistent=False)
+
+    def clshead(self, x: Tensor):
+        '''
+        x (B, *, d)
+        '''
+        return self.cls_pred_norm(x @ (self.label_emb[:self.num_class].T))
 
     def applynoise(self, img: Tensor, noise_ratio: float=0.):
         #if noise_ratio < 1e-5:
@@ -443,8 +465,7 @@ class UniTok(nn.Module):
             label = self.random_label_flip(label)
         lcond = self.label_emb[label] - self.label_emb[self.num_class]
         tcond = self.time_emb(t)# .reshape(-1, 1))
-        cond = lcond + tcond
-        
+
         seqtokens = z + self.seq_token_emb.expand(z.shape[0], -1, -1)
         atokens = self.anchor_token_emb.unsqueeze(0).repeat(z.shape[0], 1, 1)
         atokens[:, 0] += lcond
@@ -456,8 +477,9 @@ class UniTok(nn.Module):
         z2 = z[:, :- self.anchor_tokens]
 
         # DiT part
-        ret = self.headmodelforward(z2.detach(), grad_leak(cond, 1e-5), checkpoint)
-        affine_s, affine_o, affine_s1 = self.diffusion_headaffine(grad_leak(cond, 1e-5)).split(self.width, dim=-1)
+        cond = torch.concat((lcond.detach(), tcond.detach()), dim=-1)
+        ret = self.headmodelforward(z2.detach(), cond, checkpoint)
+        affine_s, affine_o, affine_s1 = self.diffusion_headaffine(cond).split(self.width, dim=-1)
         ret = self.diffusion_head((1+affine_s.unsqueeze(1)) * ret + affine_o.unsqueeze(1)) + affine_s1.unsqueeze(1) * z0.detach()
 
         if z_align is not None:
@@ -615,7 +637,7 @@ class FlowTok(nn.Module):
         pathz = alpha_t.reshape(-1, 1, 1) * z + beta_t.reshape(-1, 1, 1) * pathnoise
         velopred, rec_z3, y, align_loss3, (dec_midz, dec_z) = self.unitok.flow_forward(pathz, label, t, checkpoint, z_align1, mask_ratio=0.)
 
-        cls_pred = self.unitok.cls_head(pathz)
+        cls_pred = self.unitok.clshead(self.unitok.mid_clshead(pathz))
         dec_z, z_align2 = self.linmid(dec_z) + dec_z, self.vfhead(dec_midz) #
         return z, t, pathnoise, y, velopred, (align_loss1, align_loss3), z_align2, (rec_img1, rec_z3, cls_pred), dec_z, enc_z
     
@@ -653,10 +675,10 @@ def FlowTok_SS(**kwargs) -> FlowTok:
     return FlowTok(vit_enc_model_size="small", vit_dec_model_size="small", align_width=384, **kwargs)
 
 def FlowTok_SpSp(**kwargs) -> FlowTok:
-    return FlowTok(vit_enc_model_size="smallplus", vit_dec_model_size="smallplus", align_width=384, **kwargs)
+    return FlowTok(vit_enc_model_size="smallplus", vit_dec_model_size="smallplus", align_width=768, **kwargs)
 
 def FlowTok_MM(**kwargs) -> FlowTok:
-    return FlowTok(vit_enc_model_size="middle", vit_dec_model_size="middle", align_width=384, **kwargs)
+    return FlowTok(vit_enc_model_size="middle", vit_dec_model_size="middle", align_width=768, **kwargs)
 
 def FlowTok_SB(**kwargs) -> FlowTok:
     return FlowTok(vit_enc_model_size="small", vit_dec_model_size="base", **kwargs)
@@ -667,12 +689,14 @@ def FlowTok_SL(**kwargs) -> FlowTok:
 
 
 def FlowTok_BS(**kwargs) -> FlowTok:
-    return FlowTok(vit_enc_model_size="base", vit_dec_model_size="small", align_width=384, **kwargs)
+    return FlowTok(vit_enc_model_size="base", vit_dec_model_size="small", align_width=768, **kwargs)
 
 
 def FlowTok_BB(**kwargs) -> FlowTok:
     return FlowTok(vit_enc_model_size="base", vit_dec_model_size="base", align_width=768, **kwargs)
 
+def FlowTok_BpBp(**kwargs) -> FlowTok:
+    return FlowTok(vit_enc_model_size="baseplus", vit_dec_model_size="baseplus", align_width=768, **kwargs)
 
 def FlowTok_BL(**kwargs) -> FlowTok:
     return FlowTok(vit_enc_model_size="base", vit_dec_model_size="large", **kwargs)
@@ -706,6 +730,7 @@ FlowTok_models = {
     "FlowTok_MM": FlowTok_MM,
     "FlowTok_BS": FlowTok_BS,
     "FlowTok_BB": FlowTok_BB,
+    "FlowTok_BpBp": FlowTok_BpBp,
     "FlowTok_BL": FlowTok_BL,
     "FlowTok_LS": FlowTok_LS,
     "FlowTok_LB": FlowTok_LB,
