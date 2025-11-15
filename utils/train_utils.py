@@ -1434,7 +1434,9 @@ def train_one_epoch_flowtok(
                     else:
                         direct_z, enc_z = model.module.forward(x, label=data_dict["label"], z_align=z_dinov3, checkpoint=False, enc_only=True)
                 
-                z, t, pathnoise, y, velopred, (align_loss1, align_loss3), z_align2, (rec_img1, rec_z3, cls_pred), dec_z, aug_encz = model(x_aug, label=data_dict["label"], z_align=None, checkpoint=True)
+                z, t, pathnoise, y, velopred, (align_loss1, align_loss3), z_align2, (rec_img1, rec_z3, cls_pred), dec_z, aug_encz, enc_mask = model(x_aug, label=data_dict["label"], z_align=None, checkpoint=True)
+                
+                re_direct_z, re_enc_z = ema_model.forward(y, label=data_dict["label"], z_align=z_dinov3, checkpoint=True, enc_only=True)
                 if True:# args.no_perturb:
                     z_nonoise = z
                 else:
@@ -1480,10 +1482,11 @@ def train_one_epoch_flowtok(
                     # "zp_er": effective_rank(rec_z3.flatten(1, -1)),
                     # "zf_er": effective_rank(rec_z3.flatten(1, -1) + pathnoise.flatten(1, -1)),
                     "cls_loss": F.cross_entropy(cls_pred, data_dict["label"].flatten(), label_smoothing=0.1),
-                    
-                    "rec_aux1": (rec_img1 - x_aug).square().mean(),
-                    "enc_dec_align": ((1 - F.cosine_similarity(enc_z, dec_z, dim=-1).mean(dim=-1)) * diff_time_weight).mean(dim=-1),
-                    "rec_auxz3": ((rec_z3 - direct_z).square().flatten(1, -1).mean(dim=-1) * diff_time_weight).mean(dim=-1),
+                    "selfperc_z": (re_enc_z - enc_z).square().mean(dim=-1).mean(),
+                    "selfperc_enc_z": ((re_direct_z - direct_z).square().mean(dim=-1) * diff_time_weight).mean(),
+                    # "rec_aux1": (rec_img1 - x_aug).square().mean(),
+                    "enc_dec_align": (dec_z - enc_z).square().mean(dim=-1)[enc_mask].mean(dim=-1),
+                    "rec_auxz3": ((rec_z3 - direct_z).square().mean(dim=-1) * diff_time_weight)[enc_mask].mean(dim=-1),
                     #((rec_z3 + pathnoise - direct_z).square().flatten(1, -1).mean(dim=-1) * diff_time_weight).mean(dim=-1),
                     "diff_loss": (velopred - grad_leak(z-pathnoise, args.diff_leak)).square().mean()})
                 if args.align2_weight > 0:
@@ -1504,12 +1507,14 @@ def train_one_epoch_flowtok(
                 diff_weight = args.diff_weight # max(0, min(frac_epoch - WARMUP_EPOCH, 1)) * 
 
                 # loss = loss + 16 * loss_dict["reconstruction_l2_weighted"]
+                loss = loss + loss_dict["selfperc_z"] + loss_dict["selfperc_enc_z"]
+                
                 if args.align2_weight > 0:
                     loss = loss + loss_dict["perceptual"]
                     loss = loss + loss_dict["vf_align"]
                 loss = loss + args.cls_weight * loss_dict["cls_loss"]
                 if args.denoise_weight > 0:
-                    loss = loss + 0.25 * args.reconstruction_weight * loss_dict["rec_aux1"]
+                    # loss = loss + 0.25 * args.reconstruction_weight * loss_dict["rec_aux1"]
                     loss = loss +  args.denoise_weight * loss_dict["enc_dec_align"]
                 loss = loss +  loss_dict["rec_auxz3"]
                 loss = loss + diff_weight * loss_dict["diff_loss"]

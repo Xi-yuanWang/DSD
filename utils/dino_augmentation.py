@@ -38,8 +38,10 @@ normalize = v2.Compose(
 
 crop1 = v2.RandomResizedCrop(
                     256,
-                    scale=(0.7, 1.0),
+                    scale=(0.8, 1.0),
+                    ratio=(0.95, 1.05), # avoid distort h/w
                     interpolation=v2.InterpolationMode.BICUBIC,
+                    antialias=True
                 )
 
 crop2 = v2.RandomResizedCrop(
